@@ -157,6 +157,12 @@ export default function AdminAttendance() {
   const dates = getDatesInRange(startDate, endDate);
 
   const [attendanceData, setAttendanceData] = useState<AttendanceRecord[]>([]);
+  const [harianDate, setHarianDate] = useState(format(today, 'yyyy-MM-dd'));
+  const [harianSearch, setHarianSearch] = useState('');
+  const [harianSelectedNip, setHarianSelectedNip] = useState('all');
+  const [harianAttendanceData, setHarianAttendanceData] = useState<AttendanceRecord[]>([]);
+  const [hasFetchedHarian, setHasFetchedHarian] = useState(false);
+  const [isLoadingHarian, setIsLoadingHarian] = useState(false);
 
   const fetchAttendance = async () => {
     try {
@@ -184,6 +190,31 @@ export default function AdminAttendance() {
     }
   };
 
+  const fetchHarianAttendance = async (targetDate: string) => {
+    if (!targetDate) return;
+    setIsLoadingHarian(true);
+    try {
+      const [y, m, d] = targetDate.split('-').map(Number);
+      const targetObj = new Date(y, m - 1, d);
+      const prevObj = new Date(targetObj.getTime() - 86400000);
+      const prevDateStr = format(prevObj, 'yyyy-MM-dd');
+
+      const response = await fetch(`/api/attendance?startDate=${prevDateStr}&endDate=${targetDate}`);
+      if (response.ok) {
+        const data = await response.json();
+        setHarianAttendanceData(data);
+        setHasFetchedHarian(true);
+      } else {
+        toast.error('Gagal mengambil data absensi harian');
+      }
+    } catch (error) {
+      if (error instanceof TypeError && error.message.includes('fetch')) return;
+      console.error('Failed to fetch daily attendance:', error);
+    } finally {
+      setIsLoadingHarian(false);
+    }
+  };
+
   const fetchActivityAttendance = async () => {
     try {
       const res = await fetch('/api/activity-attendance');
@@ -201,6 +232,10 @@ export default function AdminAttendance() {
     fetchAttendance();
     fetchActivityAttendance();
   }, []);
+
+  useEffect(() => {
+    fetchHarianAttendance(harianDate);
+  }, [harianDate]);
 
   const parseTime = (timeStr: string) => {
     if (!timeStr) return 0;
@@ -264,13 +299,30 @@ export default function AdminAttendance() {
     };
   };
 
-  // Process attendance data for Harian
-  const todayStr = format(today, 'yyyy-MM-dd');
+  const isDateInLeaveRange = (leaveRecord: AttendanceRecord | null, checkDateStr: string) => {
+    if (!leaveRecord || (leaveRecord.type !== 'izin' && leaveRecord.type !== 'sakit' && leaveRecord.type !== 'Cuti' && leaveRecord.type !== 'dinas_luar' && leaveRecord.type !== 'pending' && !['izin', 'Sakit', 'Cuti', 'Dinas Luar', 'pending'].includes(leaveRecord.status))) return false;
+    
+    const startDateVal = leaveRecord.date;
+    const endDateVal = (leaveRecord.location as { endDate?: string })?.endDate || startDateVal;
+    
+    return checkDateStr >= startDateVal && checkDateStr <= endDateVal;
+  };
+
+  // Process attendance data for Harian using selected harianDate
+  const selectedHarianDate = harianDate || format(today, 'yyyy-MM-dd');
+  const sourceHarianRecords = hasFetchedHarian ? harianAttendanceData : attendanceData;
+
+  const normalizeSortTime = (timeStr?: string) => {
+    if (!timeStr || timeStr === '-') return '00:00';
+    const clean = timeStr.replace(/\./g, ':').replace(/[^\d:]/g, '');
+    const [h = '0', m = '0'] = clean.split(':');
+    return `${String(parseInt(h, 10) || 0).padStart(2, '0')}:${String(parseInt(m, 10) || 0).padStart(2, '0')}`;
+  };
   
   // Get all attendance data sorted by date and time to process chronologically
-  const sortedRecords = [...attendanceData].sort((a, b) => {
-      const dateA = new Date(`${a.date}T${a.time === '-' ? '00:00' : a.time}:00`);
-      const dateB = new Date(`${b.date}T${b.time === '-' ? '00:00' : b.time}:00`);
+  const sortedRecords = [...sourceHarianRecords].sort((a, b) => {
+      const dateA = new Date(`${a.date}T${normalizeSortTime(a.time)}:00`);
+      const dateB = new Date(`${b.date}T${normalizeSortTime(b.time)}:00`);
       return dateA.getTime() - dateB.getTime();
   });
 
@@ -290,36 +342,32 @@ export default function AdminAttendance() {
           const isLeave = ['izin', 'sakit', 'Cuti', 'dinas_luar', 'pending'].includes(record.type) || ['izin', 'Sakit', 'Cuti', 'Dinas Luar', 'pending'].includes(record.status);
           
           if (isLeave) {
-              if (record.date === todayStr) {
+              if (record.status !== 'Ditolak' && isDateInLeaveRange(record, selectedHarianDate)) {
                   processedHarianRaw.push({ inRecord: null, outRecord: null, leaveRecord: record });
               }
           } else if (record.type === 'in') {
-              // If there was an unclosed session, ignore it and start a new one (or push as missing checkout)
-              if (currentSession && currentSession.inRecord.date === todayStr) {
+              // If there was an unclosed session, push it if it started on selectedHarianDate
+              if (currentSession && currentSession.inRecord?.date === selectedHarianDate) {
                   processedHarianRaw.push({ ...currentSession });
               }
               currentSession = { inRecord: record, outRecord: null, leaveRecord: null };
           } else if (record.type === 'out') {
               if (currentSession) {
                   currentSession.outRecord = record;
-                  if (currentSession.inRecord.date === todayStr || record.date === todayStr) {
-                      // If the session started today OR finished today, we need to decide if we show it.
-                      // Usually, we only show it on the day it STARTED. (Night shift checkout today belongs to yesterday's Harian)
-                      if (currentSession.inRecord.date === todayStr) {
-                         processedHarianRaw.push({ ...currentSession });
-                      }
+                  if (currentSession.inRecord?.date === selectedHarianDate) {
+                      processedHarianRaw.push({ ...currentSession });
                   }
                   currentSession = null;
               } else {
                   // Orphaned out record (e.g. checked out without checking in)
-                  if (record.date === todayStr) {
+                  if (record.date === selectedHarianDate) {
                       processedHarianRaw.push({ inRecord: null, outRecord: record, leaveRecord: null });
                   }
               }
           }
       });
-      // If there's an unclosed session remaining for today
-      if (currentSession && currentSession.inRecord.date === todayStr) {
+      // If there's an unclosed session remaining for selectedHarianDate
+      if (currentSession && currentSession.inRecord?.date === selectedHarianDate) {
           processedHarianRaw.push({ ...currentSession });
       }
   });
@@ -329,7 +377,7 @@ export default function AdminAttendance() {
     const baseRecord = inRecord || outRecord || leaveRecord;
     if (!baseRecord) return null;
     
-    const isIzin = ['izin', 'Sakit', 'Cuti', 'Dinas Luar', 'pending'].includes(baseRecord.status);
+    const isIzin = !!leaveRecord || ['izin', 'Sakit', 'Cuti', 'Dinas Luar', 'pending'].includes(baseRecord.status);
     const locationVal = typeof baseRecord.location === 'object' && baseRecord.location !== null ? (baseRecord.location as { reason?: string; address?: string }).reason || (baseRecord.location as { reason?: string; address?: string }).address || JSON.stringify(baseRecord.location) : (baseRecord.location as string);
     
     let shiftDisplay = baseRecord.shift || "-";
@@ -343,7 +391,10 @@ export default function AdminAttendance() {
     }
 
     let displayStatus = inRecord?.status || outRecord?.status || leaveRecord?.status || baseRecord.status;
-    if (inRecord && inRecord.status === 'pending_telat') {
+    if (leaveRecord && leaveRecord.status === 'pending') {
+        const leaveLabel = leaveRecord.type === 'dinas_luar' ? 'Dinas Luar' : leaveRecord.type === 'sakit' ? 'Sakit' : leaveRecord.type === 'Cuti' ? 'Cuti' : 'Izin';
+        displayStatus = `${leaveLabel} (Menunggu)`;
+    } else if (inRecord && inRecord.status === 'pending_telat') {
         displayStatus = 'Menunggu Persetujuan (Telat)';
     } else if (inRecord && inRecord.status === 'Ditolak') {
         displayStatus = 'Ditolak (Telat)';
@@ -365,23 +416,16 @@ export default function AdminAttendance() {
       jamKeluar: outRecord ? outRecord.time : "-",
       keterangan: isIzin ? locationVal : "-"
     };
-  }).filter(Boolean);
+  }).filter((row): row is NonNullable<typeof row> => row !== null);
 
-  // Fallback to mock if empty for demonstration
-  const displayHarian = processedHarian.length > 0 ? processedHarian : [
-    { nama: "Admin User", nip: "123456", kantor: "Kantor Induk", shift: "Pagi", status: "Hadir", jamMasuk: "07:45", jamKeluar: "-", keterangan: "-" }
-  ];
+  const displayHarian = processedHarian.filter(row => {
+    const matchSelectedEmp = harianSelectedNip === 'all' || String(row.nip) === String(harianSelectedNip);
+    const q = harianSearch.trim().toLowerCase();
+    const matchSearch = !q || row.nama.toLowerCase().includes(q) || String(row.nip).toLowerCase().includes(q);
+    return matchSelectedEmp && matchSearch;
+  });
 
   // Process attendance data for Bulanan
-
-  const isDateInLeaveRange = (leaveRecord: AttendanceRecord | null, checkDateStr: string) => {
-    if (!leaveRecord || (leaveRecord.type !== 'izin' && leaveRecord.type !== 'sakit' && leaveRecord.type !== 'Cuti' && leaveRecord.type !== 'dinas_luar' && leaveRecord.type !== 'pending' && !['izin', 'Sakit', 'Cuti', 'Dinas Luar', 'pending'].includes(leaveRecord.status))) return false;
-    
-    const startDate = leaveRecord.date;
-    const endDate = (leaveRecord.location as { endDate?: string })?.endDate || startDate;
-    
-    return checkDateStr >= startDate && checkDateStr <= endDate;
-  };
 
   const getLeaveDayNumber = (leaveRecord: AttendanceRecord, checkDateStr: string) => {
     const startObj = new Date(leaveRecord.date);
@@ -519,17 +563,36 @@ export default function AdminAttendance() {
   ];
 
   const getStatusColor = (status: string) => {
+    if (status?.includes('(Menunggu)')) return 'text-rose-500 font-medium';
     switch (status) {
-      case 'M': return 'text-emerald-600 font-medium';
-      case 'Hadir (Telat)': return 'text-amber-600 font-medium';
-      case 'Menunggu Persetujuan (Telat)': return 'text-rose-500 font-medium';
-      case 'Ditolak (Telat)': return 'text-red-600 font-medium';
-      case 'C': return 'text-amber-600 font-medium';
-      case 'S': return 'text-blue-600 font-medium';
-      case 'D': return 'text-purple-600 font-medium';
-      case 'I': return 'text-indigo-600 font-medium';
-      case 'P': return 'text-rose-500 font-medium animate-pulse';
-      default: return 'text-slate-400';
+      case 'M':
+      case 'Hadir':
+      case 'Hadir (Ganti Jaga)':
+        return 'text-emerald-600 font-medium';
+      case 'Hadir (Telat)':
+      case 'Hadir (Pulang Cepat)':
+        return 'text-amber-600 font-medium';
+      case 'Menunggu Persetujuan (Telat)':
+        return 'text-rose-500 font-medium';
+      case 'Ditolak (Telat)':
+        return 'text-red-600 font-medium';
+      case 'C':
+      case 'Cuti':
+        return 'text-amber-600 font-medium';
+      case 'S':
+      case 'Sakit':
+        return 'text-blue-600 font-medium';
+      case 'D':
+      case 'Dinas Luar':
+        return 'text-purple-600 font-medium';
+      case 'I':
+      case 'izin':
+      case 'Izin':
+        return 'text-indigo-600 font-medium';
+      case 'P':
+        return 'text-rose-500 font-medium animate-pulse';
+      default:
+        return 'text-slate-500';
     }
   };
 
@@ -938,8 +1001,8 @@ export default function AdminAttendance() {
     const worksheet = workbook.addWorksheet('Absensi Harian');
 
     // Add Title
-    worksheet.mergeCells('A1:G1');
-    worksheet.getCell('A1').value = `Data Absensi Harian - ${puskesmasName}`;
+    worksheet.mergeCells('A1:H1');
+    worksheet.getCell('A1').value = `Data Absensi Harian (${selectedHarianDate}) - ${puskesmasName}`;
     worksheet.getCell('A1').font = { size: 14, bold: true };
     worksheet.getCell('A1').alignment = { horizontal: 'center' };
 
@@ -948,7 +1011,7 @@ export default function AdminAttendance() {
     worksheet.getRow(3).font = { bold: true };
 
     // Add Data
-    displayHarian.forEach((row, index) => {
+    displayHarian.forEach((row) => {
       worksheet.addRow([row.nama, row.nip, row.kantor, row.shift, row.status, row.jamMasuk, row.jamKeluar, row.keterangan]);
     });
 
@@ -968,7 +1031,7 @@ export default function AdminAttendance() {
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Absensi_Harian_${format(getServerTime(), 'yyyy-MM-dd')}.xlsx`;
+    a.download = `Absensi_Harian_${selectedHarianDate}.xlsx`;
     a.click();
     window.URL.revokeObjectURL(url);
   };
@@ -1057,7 +1120,10 @@ export default function AdminAttendance() {
           variant="outline" 
           size="sm" 
           className="flex items-center gap-2"
-          onClick={fetchAttendance}
+          onClick={() => {
+            fetchAttendance();
+            fetchHarianAttendance(harianDate);
+          }}
         >
           <RefreshCw className="h-4 w-4" />
           Perbarui Data
@@ -1091,11 +1157,57 @@ export default function AdminAttendance() {
               </Button>
             </CardHeader>
             <CardContent>
-              <div className="flex gap-4 mb-4">
-                <Input type="date" className="w-auto" />
-                <Input placeholder="Cari Nama Karyawan..." className="max-w-sm" />
+              <div className="flex flex-col sm:flex-row flex-wrap gap-3 mb-4 items-stretch sm:items-center">
+                <Input
+                  type="date"
+                  value={harianDate}
+                  onChange={(e) => setHarianDate(e.target.value)}
+                  className="w-full sm:w-auto"
+                />
+                <Select value={harianSelectedNip} onValueChange={setHarianSelectedNip}>
+                  <SelectTrigger className="w-full sm:w-64">
+                    <SelectValue placeholder="Semua Karyawan">
+                      {harianSelectedNip === 'all'
+                        ? 'Semua Karyawan'
+                        : (() => {
+                            const selectedEmp = employees.find(e => String(e.nip) === String(harianSelectedNip));
+                            return selectedEmp ? `${selectedEmp.name} (${selectedEmp.nip})` : harianSelectedNip;
+                          })()}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Semua Karyawan</SelectItem>
+                    {[...employees]
+                      .sort((a, b) => a.name.localeCompare(b.name))
+                      .map((emp) => (
+                        <SelectItem key={emp.nip} value={emp.nip}>
+                          {emp.name} ({emp.nip})
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+                <Input
+                  placeholder="Cari Nama Karyawan / NIP..."
+                  value={harianSearch}
+                  onChange={(e) => setHarianSearch(e.target.value)}
+                  className="w-full sm:max-w-sm"
+                />
+                {(harianSearch || harianSelectedNip !== 'all' || harianDate !== format(today, 'yyyy-MM-dd')) && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setHarianDate(format(today, 'yyyy-MM-dd'));
+                      setHarianSelectedNip('all');
+                      setHarianSearch('');
+                    }}
+                  >
+                    Reset Filter
+                  </Button>
+                )}
               </div>
-              <div className="rounded-md border">
+              <div className="rounded-md border overflow-x-auto">
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -1110,18 +1222,33 @@ export default function AdminAttendance() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {displayHarian.map((row, idx) => (
-                      <TableRow key={idx}>
-                        <TableCell className="font-medium">{row.nama}</TableCell>
-                        <TableCell>{row.nip}</TableCell>
-                        <TableCell>{row.kantor}</TableCell>
-                        <TableCell>{row.shift}</TableCell>
-                        <TableCell><span className={getStatusColor(row.status === "Hadir" ? "M" : row.status)}>{row.status}</span></TableCell>
-                        <TableCell>{row.jamMasuk}</TableCell>
-                        <TableCell>{row.jamKeluar}</TableCell>
-                        <TableCell>{row.keterangan}</TableCell>
+                    {isLoadingHarian ? (
+                      <TableRow>
+                        <TableCell colSpan={8} className="text-center py-8 text-slate-500">
+                          Memuat data absensi tanggal {selectedHarianDate}...
+                        </TableCell>
                       </TableRow>
-                    ))}
+                    ) : displayHarian.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={8} className="text-center py-8 text-slate-500">
+                          Tidak ada data absensi untuk tanggal {selectedHarianDate}
+                          {(harianSearch || harianSelectedNip !== 'all') ? ' sesuai filter karyawan yang dipilih.' : '.'}
+                        </TableCell>
+                      </TableRow>
+                    ) : (
+                      displayHarian.map((row, idx) => (
+                        <TableRow key={`${row.nip}-${idx}`}>
+                          <TableCell className="font-medium">{row.nama}</TableCell>
+                          <TableCell>{row.nip}</TableCell>
+                          <TableCell>{row.kantor}</TableCell>
+                          <TableCell>{row.shift}</TableCell>
+                          <TableCell><span className={getStatusColor(row.status === "Hadir" ? "M" : row.status)}>{row.status}</span></TableCell>
+                          <TableCell>{row.jamMasuk}</TableCell>
+                          <TableCell>{row.jamKeluar}</TableCell>
+                          <TableCell>{row.keterangan}</TableCell>
+                        </TableRow>
+                      ))
+                    )}
                   </TableBody>
                 </Table>
               </div>
