@@ -135,39 +135,66 @@ export default function AdminSettings() {
   };
 
   const handleExportUsers = async () => {
-    const workbook = new ExcelJS.Workbook();
-    const worksheet = workbook.addWorksheet('Data User');
-    worksheet.addRow(['ID', 'Nama', 'Email', 'Role']);
-    worksheet.addRow(['1', 'Admin User', 'admin@puskesmas.com', 'Admin']);
-    worksheet.addRow(['2', 'Regular User', 'user@puskesmas.com', 'User']);
-    
-    const buffer = await workbook.xlsx.writeBuffer();
-    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Data_User_${format(getServerTime(), 'yyyy-MM-dd')}.xlsx`;
-    a.click();
-    window.URL.revokeObjectURL(url);
-    toast.success("Data User berhasil diekspor!");
+    try {
+      const [empRes, adminRes] = await Promise.all([
+        fetch('/api/employees'),
+        fetch('/api/admins')
+      ]);
+      const employeesData = empRes.ok ? await empRes.json() : [];
+      const adminsData = adminRes.ok ? await adminRes.json() : [];
+
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Data User');
+      worksheet.addRow(['NIP', 'Nama', 'Email', 'Role']);
+
+      adminsData.forEach((a: any) => {
+        worksheet.addRow([a.nip || '-', a.name || '-', a.email || '-', a.group || 'Admin']);
+      });
+      employeesData.forEach((e: any) => {
+        worksheet.addRow([e.nip || '-', e.name || '-', e.email || '-', 'User']);
+      });
+
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Data_User_${format(getServerTime(), 'yyyy-MM-dd')}.xlsx`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+      toast.success("Data User berhasil diekspor!");
+    } catch (error) {
+      console.error('Error exporting users:', error);
+      toast.error("Gagal mengekspor data user");
+    }
   };
 
   const handleExportAbsensi = async () => {
-    const workbook = new ExcelJS.Workbook();
-    const worksheet = workbook.addWorksheet('Data Absensi');
-    worksheet.addRow(['Tanggal', 'Nama', 'Status', 'Jam Masuk']);
-    worksheet.addRow(['2026-04-01', 'Admin User', 'Hadir', '07:45']);
-    worksheet.addRow(['2026-04-01', 'Regular User', 'Hadir', '07:50']);
-    
-    const buffer = await workbook.xlsx.writeBuffer();
-    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Data_Absensi_Semua_${format(getServerTime(), 'yyyy-MM-dd')}.xlsx`;
-    a.click();
-    window.URL.revokeObjectURL(url);
-    toast.success("Data Absensi berhasil diekspor!");
+    try {
+      const res = await fetch('/api/attendance');
+      const attData = res.ok ? await res.json() : [];
+
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Data Absensi');
+      worksheet.addRow(['Tanggal', 'NIP', 'Nama', 'Tipe', 'Status', 'Jam']);
+
+      attData.forEach((row: any) => {
+        worksheet.addRow([row.date || '-', row.nip || '-', row.name || '-', row.type || '-', row.status || '-', row.time || '-']);
+      });
+
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Data_Absensi_Semua_${format(getServerTime(), 'yyyy-MM-dd')}.xlsx`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+      toast.success("Data Absensi berhasil diekspor!");
+    } catch (error) {
+      console.error('Error exporting attendance:', error);
+      toast.error("Gagal mengekspor data absensi");
+    }
   };
 
   return (

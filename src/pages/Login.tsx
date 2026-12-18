@@ -6,11 +6,11 @@ import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from 'sonner';
-import { Activity } from 'lucide-react';
+import { Activity, ShieldCheck } from 'lucide-react';
 import FingerprintJS from '@fingerprintjs/fingerprintjs';
 
 export default function Login() {
-  const [view, setView] = useState<'login' | 'register' | 'forgot'>('login');
+  const [view, setView] = useState<'login' | 'register' | 'forgot' | 'setup'>('login');
   
   // Login state
   const [nip, setNip] = useState('');
@@ -30,6 +30,15 @@ export default function Login() {
 
   // Forgot password state
   const [forgotEmail, setForgotEmail] = useState('');
+
+  // Initial setup state (only shown on fresh install when no admin exists and env vars are unset)
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [setupName, setSetupName] = useState('');
+  const [setupNip, setSetupNip] = useState('');
+  const [setupEmail, setSetupEmail] = useState('');
+  const [setupPhone, setSetupPhone] = useState('');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
 
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
@@ -94,6 +103,22 @@ export default function Login() {
       }
     };
     fetchUnitsAndLocations();
+
+    const checkSetupStatus = async () => {
+      try {
+        const response = await fetch('/api/setup/status');
+        if (response.ok) {
+          const data = await response.json();
+          if (data.needsSetup) {
+            setNeedsSetup(true);
+            setView('setup');
+          }
+        }
+      } catch (error) {
+        console.error('Failed to check setup status:', error);
+      }
+    };
+    checkSetupStatus();
   }, [navigate]);
 
   const generateDeviceId = async () => {
@@ -234,26 +259,178 @@ export default function Login() {
     }
   };
 
+  const handleInitialSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (setupPassword.length < 6) {
+      toast.error('Kata sandi minimal 6 karakter');
+      return;
+    }
+    if (setupPassword !== setupConfirmPassword) {
+      toast.error('Konfirmasi kata sandi tidak cocok');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const response = await fetch('/api/setup/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: setupName,
+          nip: setupNip,
+          email: setupEmail,
+          phone: setupPhone,
+          password: setupPassword,
+        }),
+      });
+      const data = await response.json();
+      if (data.success) {
+        toast.success(data.message || 'Akun Superadmin awal berhasil dibuat');
+        setNip(setupNip);
+        setSetupName('');
+        setSetupNip('');
+        setSetupEmail('');
+        setSetupPhone('');
+        setSetupPassword('');
+        setSetupConfirmPassword('');
+        setNeedsSetup(false);
+        setView('login');
+      } else {
+        toast.error(data.message || 'Gagal menyelesaikan pengaturan awal');
+      }
+    } catch (error) {
+      toast.error('Terjadi kesalahan server');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
       <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-100 dark:border-slate-800 p-8">
         
         <div className="flex flex-col items-center mb-8">
-          {/* Logo Joko Tingkir Placeholder */}
+          {/* Logo Placeholder */}
           <div className="w-20 h-20 bg-emerald-100 dark:bg-emerald-900/30 rounded-full flex items-center justify-center mb-4 overflow-hidden">
-            {appLogo ? (
+            {view === 'setup' ? (
+              <ShieldCheck className="w-10 h-10 text-emerald-600 dark:text-emerald-500" />
+            ) : appLogo ? (
               <img src={appLogo} alt="Logo" className="w-full h-full object-contain" />
             ) : (
               <Activity className="w-10 h-10 text-emerald-600 dark:text-emerald-500" />
             )}
           </div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50 text-center">
-            {view === 'login' ? `Welcome To ${appName}` : view === 'register' ? 'Buat Akun Baru' : 'Lupa Kata Sandi'}
+            {view === 'setup'
+              ? 'Pengaturan Awal Instalasi'
+              : view === 'login'
+                ? `Welcome To ${appName}`
+                : view === 'register'
+                  ? 'Buat Akun Baru'
+                  : 'Lupa Kata Sandi'}
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 text-center mt-2">
-            {view === 'login' ? 'Masuk untuk mengakses dasbor Anda' : view === 'register' ? 'Daftar untuk mulai menggunakan aplikasi' : 'Masukkan email untuk mereset kata sandi Anda'}
+            {view === 'setup'
+              ? 'Buat akun Superadmin pertama Anda (atau atur melalui environment variable .env)'
+              : view === 'login'
+                ? 'Masuk untuk mengakses dasbor Anda'
+                : view === 'register'
+                  ? 'Daftar untuk mulai menggunakan aplikasi'
+                  : 'Masukkan email untuk mereset kata sandi Anda'}
           </p>
         </div>
+
+        {view === 'setup' && (
+          <form onSubmit={handleInitialSetup} className="space-y-4">
+            <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-300">
+              Belum ada akun Superadmin terkonfigurasi. Silakan buat akun Superadmin awal untuk mulai menggunakan aplikasi.
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="setupName">Nama Lengkap</Label>
+              <Input
+                id="setupName"
+                type="text"
+                placeholder="Nama Administrator"
+                value={setupName}
+                onChange={(e) => setSetupName(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="setupNip">NIP / NIK Admin</Label>
+              <Input
+                id="setupNip"
+                type="text"
+                placeholder="Masukkan NIP atau ID Admin"
+                value={setupNip}
+                onChange={(e) => setSetupNip(e.target.value)}
+                required
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-2">
+                <Label htmlFor="setupEmail">Email</Label>
+                <Input
+                  id="setupEmail"
+                  type="email"
+                  placeholder="nama@contoh.com"
+                  value={setupEmail}
+                  onChange={(e) => setSetupEmail(e.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="setupPhone">No. Telepon</Label>
+                <Input
+                  id="setupPhone"
+                  type="text"
+                  placeholder="08..."
+                  value={setupPhone}
+                  onChange={(e) => setSetupPhone(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="setupPassword">Kata Sandi (min. 6 karakter)</Label>
+              <Input
+                id="setupPassword"
+                type="password"
+                placeholder="••••••••"
+                value={setupPassword}
+                onChange={(e) => setSetupPassword(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="setupConfirmPassword">Konfirmasi Kata Sandi</Label>
+              <Input
+                id="setupConfirmPassword"
+                type="password"
+                placeholder="••••••••"
+                value={setupConfirmPassword}
+                onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                required
+              />
+            </div>
+            <Button
+              type="submit"
+              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-6 rounded-xl text-md font-semibold mt-2"
+              disabled={loading}
+            >
+              {loading ? 'Menyimpan...' : 'Simpan & Aktifkan Admin'}
+            </Button>
+            {!needsSetup && (
+              <div className="text-center text-sm text-slate-600 dark:text-slate-400">
+                <button
+                  type="button"
+                  onClick={() => setView('login')}
+                  className="font-semibold text-emerald-600 hover:text-emerald-500"
+                >
+                  Kembali ke Login
+                </button>
+              </div>
+            )}
+          </form>
+        )}
 
         {view === 'login' && (
           <form onSubmit={handleLogin} className="space-y-5">
@@ -366,7 +543,7 @@ export default function Login() {
               <Input 
                 id="regEmail" 
                 type="email" 
-                placeholder="email@puskesmas.com" 
+                placeholder="nama@contoh.com" 
                 value={regEmail}
                 onChange={(e) => setRegEmail(e.target.value)}
                 required
@@ -486,7 +663,7 @@ export default function Login() {
               <Input 
                 id="forgotEmail" 
                 type="email" 
-                placeholder="email@puskesmas.com" 
+                placeholder="nama@contoh.com" 
                 value={forgotEmail}
                 onChange={(e) => setForgotEmail(e.target.value)}
                 required

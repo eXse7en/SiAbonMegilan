@@ -557,10 +557,7 @@ export default function AdminAttendance() {
     };
   });
 
-  const displayBulanan = bulananData.length > 0 ? bulananData : [
-    { nama: "Admin User", nip: "123456", totalHours: "120 jam", attendance: { [firstDayOfMonth]: "M", [format(new Date(today.getFullYear(), today.getMonth(), 2), 'yyyy-MM-dd')]: "M", [format(new Date(today.getFullYear(), today.getMonth(), 3), 'yyyy-MM-dd')]: "S" } },
-    { nama: "Regular User", nip: "654321", totalHours: "105 jam", attendance: { [firstDayOfMonth]: "M", [format(new Date(today.getFullYear(), today.getMonth(), 2), 'yyyy-MM-dd')]: "C", [format(new Date(today.getFullYear(), today.getMonth(), 3), 'yyyy-MM-dd')]: "M" } }
-  ];
+  const displayBulanan = bulananData;
 
   const getStatusColor = (status: string) => {
     if (status?.includes('(Menunggu)')) return 'text-rose-500 font-medium';
