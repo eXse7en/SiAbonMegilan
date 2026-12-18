@@ -1,10 +1,43 @@
 import express from 'express';
 import cors from 'cors';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleSpreadsheet } from 'google-spreadsheet';
 import { JWT } from 'google-auth-library';
 import { Resend } from 'resend';
+
+// Password hashing & timing-safe verification (backwards compatible with legacy plaintext rows)
+function hashPassword(plain: string): string {
+  const clean = String(plain || '').trim();
+  if (!clean) return '';
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(clean, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPassword(input: string, stored: string): boolean {
+  const cleanInput = String(input || '').trim();
+  const cleanStored = String(stored || '').trim();
+  if (!cleanInput || !cleanStored) return false;
+  if (cleanStored.startsWith('scrypt$')) {
+    const parts = cleanStored.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, hashHex] = parts;
+    try {
+      const derived = crypto.scryptSync(cleanInput, salt, 64);
+      const expected = Buffer.from(hashHex, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+  const a = Buffer.from(cleanInput, 'utf8');
+  const b = Buffer.from(cleanStored, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 // Initialize Resend
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
@@ -17,16 +50,11 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-  // Mock Database (In-Memory for Prototype)
+  // In-Memory Fallback Database (Populated only via env vars or runtime registration/setup)
   const db = {
-    users: [
-      { id: 1, nip: '123456', name: 'Admin User', email: 'admin@puskesmas.com', role: 'admin', password: 'password', office: 'Kantor Induk', group: 'Superadmin' },
-      { id: 2, nip: '654321', name: 'Regular User', email: 'user@puskesmas.com', role: 'user', password: 'password', office: 'Pustu A' },
-    ],
-    employees: [
-      { id: '1', name: 'Admin User', nip: '123456', office: 'Kantor Induk', email: 'admin@puskesmas.com', gender: 'Laki-laki', cluster: 'Klaster 1', unit: 'Manajemen' },
-      { id: '2', name: 'Regular User', nip: '654321', office: 'Pustu A', email: 'user@puskesmas.com', gender: 'Perempuan', cluster: 'Klaster 2', unit: 'Pustu' }
-    ],
+    admins: [] as any[],
+    users: [] as any[],
+    employees: [] as any[],
     attendance: [],
     locations: [
       { id: 1, name: 'Kantor Induk', lat: -7.250445, lng: 112.768845, radius: 300 },
@@ -175,7 +203,236 @@ async function startServer() {
     return sheet;
   }
 
+  function getEnvInitialAdmin() {
+    const nip = (process.env.INITIAL_ADMIN_NIP || '').trim();
+    const password = (process.env.INITIAL_ADMIN_PASSWORD || '').trim();
+    if (!nip || !password) return null;
+    return {
+      id: 'env-admin-1',
+      nip,
+      name: (process.env.INITIAL_ADMIN_NAME || 'Administrator').trim(),
+      email: (process.env.INITIAL_ADMIN_EMAIL || '').trim(),
+      phone: (process.env.INITIAL_ADMIN_PHONE || '').trim(),
+      group: 'Superadmin',
+      isActive: true,
+      access: ['Dashboard', 'Absensi', 'Master Data', 'Sistem', 'Laporan'],
+      password
+    };
+  }
+
+  function getEnvInitialUser() {
+    const nip = (process.env.INITIAL_USER_NIP || '').trim();
+    const password = (process.env.INITIAL_USER_PASSWORD || '').trim();
+    if (!nip || !password) return null;
+    return {
+      id: 'env-user-1',
+      nip,
+      name: (process.env.INITIAL_USER_NAME || 'Pegawai Awal').trim(),
+      email: (process.env.INITIAL_USER_EMAIL || '').trim(),
+      role: 'user',
+      office: (process.env.INITIAL_USER_OFFICE || 'Kantor Induk').trim(),
+      office2: '',
+      gender: '',
+      cluster: '',
+      unit: '',
+      password
+    };
+  }
+
+  async function bootstrapInitialAccounts() {
+    const envAdmin = getEnvInitialAdmin();
+    const envUser = getEnvInitialUser();
+
+    if (doc) {
+      try {
+        if (envAdmin) {
+          const adminSheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
+          if (adminSheet) {
+            const rows = await adminSheet.getRows();
+            if (rows.length === 0) {
+              await adminSheet.addRow({
+                id: envAdmin.id,
+                name: envAdmin.name,
+                nip: envAdmin.nip,
+                email: envAdmin.email,
+                phone: envAdmin.phone,
+                group: envAdmin.group,
+                isActive: 'true',
+                access: JSON.stringify(envAdmin.access),
+                password: hashPassword(envAdmin.password)
+              });
+              delete cache['admins'];
+              console.log('Initial Superadmin seeded to Admins sheet from environment.');
+            }
+          }
+        }
+
+        if (envUser) {
+          const userSheet = await getOrCreateSheet('Users', ['id', 'nip', 'name', 'email', 'role', 'password', 'gender', 'cluster', 'unit', 'office', 'office2']);
+          const hashedPwd = hashPassword(envUser.password);
+          if (userSheet) {
+            const rows = await userSheet.getRows();
+            if (rows.length === 0) {
+              await userSheet.addRow({
+                id: envUser.id,
+                nip: envUser.nip,
+                name: envUser.name,
+                email: envUser.email,
+                role: 'user',
+                password: hashedPwd,
+                gender: '',
+                cluster: '',
+                unit: '',
+                office: envUser.office,
+                office2: ''
+              });
+              console.log('Initial user seeded to Users sheet from environment.');
+            }
+          }
+
+          const empSheet = await getOrCreateSheet('Employees', ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount']);
+          if (empSheet) {
+            const empRows = await empSheet.getRows();
+            if (!empRows.some(r => String(r.get('nip') || '').trim() === envUser.nip)) {
+              await empSheet.addRow({
+                id: envUser.id,
+                name: envUser.name,
+                nip: envUser.nip,
+                office: envUser.office,
+                office2: '',
+                email: envUser.email,
+                gender: '',
+                cluster: '',
+                unit: '',
+                password: hashedPwd,
+                photoUrl: '',
+                photoUploadCount: '0'
+              });
+              delete cache['employees'];
+            }
+          }
+        }
+      } catch (error) {
+        console.error('Error bootstrapping initial accounts to spreadsheet:', error);
+      }
+    } else {
+      if (envAdmin && !db.admins.some(a => a.nip === envAdmin.nip)) {
+        db.admins.push({
+          ...envAdmin,
+          password: hashPassword(envAdmin.password)
+        });
+      }
+      if (envUser && !db.users.some(u => u.nip === envUser.nip)) {
+        const hashedPwd = hashPassword(envUser.password);
+        db.users.push({ ...envUser, password: hashedPwd });
+        if (!db.employees.some(e => e.nip === envUser.nip)) {
+          db.employees.push({
+            id: envUser.id,
+            name: envUser.name,
+            nip: envUser.nip,
+            office: envUser.office,
+            office2: '',
+            email: envUser.email,
+            gender: '',
+            cluster: '',
+            unit: '',
+            password: hashedPwd
+          });
+        }
+      }
+    }
+  }
+
+  await bootstrapInitialAccounts();
+
   // API Routes
+
+  // --- Initial Installation Setup API ---
+  app.get('/api/setup/status', async (req, res) => {
+    const envAdmin = getEnvInitialAdmin();
+    let hasStoredAdmin = false;
+
+    if (doc) {
+      try {
+        const adminSheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
+        if (adminSheet) {
+          const rows = await adminSheet.getRows();
+          hasStoredAdmin = rows.length > 0;
+        }
+      } catch (error) {
+        console.error('Error checking setup status:', error);
+      }
+    } else {
+      hasStoredAdmin = db.admins.length > 0;
+    }
+
+    res.json({
+      needsSetup: !envAdmin && !hasStoredAdmin,
+      hasEnvAdmin: Boolean(envAdmin),
+      hasDefaultEmployeePassword: Boolean((process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim())
+    });
+  });
+
+  app.post('/api/setup/init', async (req, res) => {
+    const envAdmin = getEnvInitialAdmin();
+    if (envAdmin) {
+      return res.status(403).json({ success: false, message: 'Admin awal sudah dikonfigurasi melalui environment variable.' });
+    }
+
+    const name = String(req.body.name || '').trim();
+    const nip = String(req.body.nip || '').trim();
+    const email = String(req.body.email || '').trim();
+    const phone = String(req.body.phone || '').trim();
+    const password = String(req.body.password || '').trim();
+
+    if (!name || !nip || !password) {
+      return res.status(400).json({ success: false, message: 'Nama, NIP/NIK, dan Kata Sandi wajib diisi.' });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ success: false, message: 'Kata sandi minimal 6 karakter.' });
+    }
+
+    const adminPayload = {
+      id: Date.now().toString(),
+      name,
+      nip,
+      email,
+      phone,
+      group: 'Superadmin',
+      isActive: true,
+      access: ['Dashboard', 'Absensi', 'Master Data', 'Sistem', 'Laporan'],
+      password: hashPassword(password)
+    };
+
+    if (doc) {
+      try {
+        const sheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
+        if (!sheet) {
+          return res.status(500).json({ success: false, message: 'Spreadsheet tidak tersedia.' });
+        }
+        const existingRows = await sheet.getRows();
+        if (existingRows.length > 0) {
+          return res.status(403).json({ success: false, message: 'Pengaturan awal sudah selesai. Silakan login.' });
+        }
+        await sheet.addRow({
+          ...adminPayload,
+          isActive: 'true',
+          access: JSON.stringify(adminPayload.access)
+        });
+        delete cache['admins'];
+      } catch (error) {
+        console.error('Error initializing first admin:', error);
+        return res.status(500).json({ success: false, message: 'Gagal menyimpan akun Superadmin awal.' });
+      }
+    } else {
+      if (db.admins.length > 0) {
+        return res.status(403).json({ success: false, message: 'Pengaturan awal sudah selesai. Silakan login.' });
+      }
+      db.admins.push(adminPayload);
+    }
+
+    res.json({ success: true, message: 'Akun Superadmin awal berhasil dibuat. Silakan masuk.' });
+  });
 
   // --- Employees API ---
   app.get('/api/employees', async (req, res) => {
@@ -195,7 +452,6 @@ async function startServer() {
               gender: row.get('gender'),
               cluster: row.get('cluster'),
               unit: row.get('unit'),
-              password: row.get('password'),
               photoUrl: row.get('photoUrl'),
               photoUploadCount: row.get('photoUploadCount') ? parseInt(row.get('photoUploadCount'), 10) : 0
             }));
@@ -207,29 +463,39 @@ async function startServer() {
         console.error('Error fetching employees from spreadsheet:', error);
       }
     }
-    res.json(db.employees);
+    res.json(db.employees.map(({ password: _pwd, ...rest }: any) => rest));
   });
 
   app.post('/api/employees', async (req, res) => {
-    const employee = req.body;
-    
+    const employee = req.body || {};
+    const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
+    const rawPassword = String(employee.password || defaultPwd || '').trim();
+    const hashedPassword = rawPassword ? hashPassword(rawPassword) : '';
+    const employeeToSave = {
+      ...employee,
+      office2: employee.office2 || '',
+      password: hashedPassword
+    };
+
     if (doc) {
       try {
         const sheet = await getOrCreateSheet('Employees', ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount']);
         if (sheet) {
-          await sheet.addRow({
-            ...employee,
-            office2: employee.office2 || ''
-          });
+          await sheet.addRow(employeeToSave);
           delete cache['employees'];
         }
       } catch (error) {
         console.error('Error saving employee to spreadsheet:', error);
       }
     } else {
-      db.employees.push(employee);
+      db.employees.push(employeeToSave);
     }
-    res.json({ success: true, message: 'Karyawan berhasil ditambahkan' });
+    res.json({
+      success: true,
+      message: rawPassword
+        ? 'Karyawan berhasil ditambahkan dengan password default dari konfigurasi server.'
+        : 'Karyawan berhasil ditambahkan. Karyawan dapat membuat password melalui menu Daftar.'
+    });
   });
 
   app.post('/api/employees/bulk', async (req, res) => {
@@ -239,16 +505,21 @@ async function startServer() {
       return res.status(400).json({ success: false, message: 'Data harus berupa array' });
     }
 
+    const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
+    const preparedEmployees = employeesData.map(emp => {
+      const rawPassword = String(emp.password || defaultPwd || '').trim();
+      return {
+        ...emp,
+        office2: emp.office2 || '',
+        password: rawPassword ? hashPassword(rawPassword) : ''
+      };
+    });
+
     if (doc) {
       try {
         const sheet = await getOrCreateSheet('Employees', ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount']);
         if (sheet) {
-          // Flatten data and add rows
-          const rows = employeesData.map(emp => ({
-            ...emp,
-            office2: emp.office2 || ''
-          }));
-          await sheet.addRows(rows);
+          await sheet.addRows(preparedEmployees);
           delete cache['employees'];
         }
       } catch (error) {
@@ -256,7 +527,7 @@ async function startServer() {
         return res.status(500).json({ success: false, message: `Gagal menyimpan data ke spreadsheet: ${error instanceof Error ? error.message : String(error)}` });
       }
     } else {
-      db.employees.push(...employeesData);
+      db.employees.push(...preparedEmployees);
     }
     res.json({ success: true, message: `${employeesData.length} karyawan berhasil ditambahkan` });
   });
@@ -360,8 +631,7 @@ async function startServer() {
               phone: row.get('phone'),
               group: row.get('group'),
               isActive: String(row.get('isActive')).toLowerCase() === 'true',
-              access: row.get('access') ? JSON.parse(row.get('access')) : [],
-              password: row.get('password')
+              access: row.get('access') ? JSON.parse(row.get('access')) : []
             }));
           }
           return [];
@@ -371,26 +641,35 @@ async function startServer() {
         console.error('Error fetching admins from spreadsheet:', error);
       }
     }
-    res.json([]);
+    res.json(db.admins.map(({ password: _pwd, ...rest }: any) => rest));
   });
 
   app.post('/api/admins', async (req, res) => {
-    const admin = req.body;
-    
+    const admin = req.body || {};
+    const hashedPassword = admin.password ? hashPassword(admin.password) : '';
+
     if (doc) {
       try {
         const sheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
         if (sheet) {
           await sheet.addRow({
             ...admin,
-            isActive: admin.isActive.toString(),
-            access: JSON.stringify(admin.access)
+            password: hashedPassword,
+            isActive: Boolean(admin.isActive).toString(),
+            access: JSON.stringify(admin.access || [])
           });
           delete cache['admins'];
         }
       } catch (error) {
         console.error('Error saving admin to spreadsheet:', error);
       }
+    } else {
+      db.admins.push({
+        ...admin,
+        password: hashedPassword,
+        isActive: Boolean(admin.isActive),
+        access: admin.access || []
+      });
     }
     res.json({ success: true, message: 'Admin berhasil ditambahkan' });
   });
@@ -411,13 +690,15 @@ async function startServer() {
       } catch (error) {
         console.error('Error deleting admin from spreadsheet:', error);
       }
+    } else {
+      db.admins = db.admins.filter(a => String(a.id) !== String(id));
     }
     res.json({ success: true, message: 'Admin berhasil dihapus' });
   });
 
   app.put('/api/admins/:id', async (req, res) => {
     const { id } = req.params;
-    const admin = req.body;
+    const admin = req.body || {};
     if (doc) {
       try {
         const sheet = await getSheet('Admins');
@@ -430,9 +711,9 @@ async function startServer() {
             rowToUpdate.set('email', admin.email);
             rowToUpdate.set('phone', admin.phone);
             rowToUpdate.set('group', admin.group);
-            rowToUpdate.set('isActive', admin.isActive.toString());
-            rowToUpdate.set('access', JSON.stringify(admin.access));
-            if (admin.password) rowToUpdate.set('password', admin.password);
+            rowToUpdate.set('isActive', Boolean(admin.isActive).toString());
+            rowToUpdate.set('access', JSON.stringify(admin.access || []));
+            if (admin.password) rowToUpdate.set('password', hashPassword(admin.password));
             await rowToUpdate.save();
             delete cache['admins'];
           }
@@ -441,38 +722,57 @@ async function startServer() {
         console.error('Error updating admin in spreadsheet:', error);
         return res.status(500).json({ success: false, message: 'Gagal memperbarui admin di spreadsheet' });
       }
+    } else {
+      const idx = db.admins.findIndex(a => String(a.id) === String(id));
+      if (idx !== -1) {
+        db.admins[idx] = {
+          ...db.admins[idx],
+          ...admin,
+          password: admin.password ? hashPassword(admin.password) : db.admins[idx].password
+        };
+      }
     }
     res.json({ success: true, message: 'Admin berhasil diperbarui' });
   });
 
   // --- Auth API ---
   app.post('/api/login', async (req, res) => {
-    const nip = (req.body.nip || '').trim();
-    const password = (req.body.password || '').trim();
-    console.log(`Login attempt for NIP: ${nip}`);
-    
-    let user = null;
+    const nip = String(req.body.nip || '').trim();
+    const password = String(req.body.password || '').trim();
+
+    if (!nip || !password) {
+      return res.status(401).json({ success: false, message: 'NIP dan Password wajib diisi' });
+    }
+
+    let user: any = null;
+    let adminNipFoundInSheet = false;
+
     if (doc) {
       try {
         // Check Admins first
         const adminSheet = await getSheet('Admins');
         if (adminSheet) {
           const rows = await adminSheet.getRows();
-          const row = rows.find(r => String(r.get('nip') || '').trim() === nip && String(r.get('password') || '').trim() === password && String(r.get('isActive')).trim().toLowerCase() === 'true');
-          if (row) {
-            let access = [];
-            try {
-              access = JSON.parse(row.get('access'));
-            } catch (e) {}
-            user = { 
-              id: row.get('id'), 
-              nip: String(row.get('nip') || '').trim(), 
-              name: row.get('name'), 
-              role: 'admin',
-              group: row.get('group'),
-              access
-            };
-            console.log('Admin found:', user.name);
+          const matchedNipAdmin = rows.find(r => String(r.get('nip') || '').trim() === nip);
+          if (matchedNipAdmin) {
+            adminNipFoundInSheet = true;
+            if (
+              String(matchedNipAdmin.get('isActive')).trim().toLowerCase() === 'true' &&
+              verifyPassword(password, matchedNipAdmin.get('password'))
+            ) {
+              let access = [];
+              try {
+                access = JSON.parse(matchedNipAdmin.get('access'));
+              } catch (e) {}
+              user = {
+                id: matchedNipAdmin.get('id'),
+                nip: String(matchedNipAdmin.get('nip') || '').trim(),
+                name: matchedNipAdmin.get('name'),
+                role: 'admin',
+                group: matchedNipAdmin.get('group'),
+                access
+              };
+            }
           }
         }
 
@@ -481,23 +781,119 @@ async function startServer() {
           const userSheet = await getSheet('Users');
           if (userSheet) {
             const rows = await userSheet.getRows();
-            const row = rows.find(r => String(r.get('nip') || '').trim() === nip && String(r.get('password') || '').trim() === password);
+            const row = rows.find(r =>
+              String(r.get('nip') || '').trim() === nip &&
+              verifyPassword(password, r.get('password'))
+            );
             if (row) {
-              user = { id: row.get('id'), nip: String(row.get('nip') || '').trim(), name: row.get('name'), role: row.get('role'), office: row.get('office'), office2: row.get('office2'), unit: row.get('unit') || '' };
-              console.log('User found:', user.name);
+              user = {
+                id: row.get('id'),
+                nip: String(row.get('nip') || '').trim(),
+                name: row.get('name'),
+                role: row.get('role'),
+                office: row.get('office'),
+                office2: row.get('office2'),
+                unit: row.get('unit') || ''
+              };
+            }
+          }
+        }
+
+        // Also allow Employees added with DEFAULT_EMPLOYEE_PASSWORD to log in directly
+        if (!user) {
+          const empSheet = await getSheet('Employees');
+          if (empSheet) {
+            const rows = await empSheet.getRows();
+            const row = rows.find(r =>
+              String(r.get('nip') || '').trim() === nip &&
+              verifyPassword(password, r.get('password'))
+            );
+            if (row) {
+              user = {
+                id: row.get('id'),
+                nip: String(row.get('nip') || '').trim(),
+                name: row.get('name'),
+                role: 'user',
+                office: row.get('office'),
+                office2: row.get('office2'),
+                unit: row.get('unit') || ''
+              };
             }
           }
         }
       } catch (error) {
         console.error('Error logging in from spreadsheet:', error);
-        // Add more context to the error
-        console.error('Spreadsheet configuration might be invalid or sheet missing.');
       }
     }
-    
+
+    // In-memory DB fallback
     if (!user) {
-      user = db.users.find(u => u.nip === nip && u.password === password);
-      if (user) console.log('User found in mock DB:', user.name);
+      const memAdmin = db.admins.find(a =>
+        String(a.nip || '').trim() === nip &&
+        a.isActive &&
+        verifyPassword(password, a.password)
+      );
+      if (memAdmin) {
+        user = {
+          id: memAdmin.id,
+          nip: memAdmin.nip,
+          name: memAdmin.name,
+          role: 'admin',
+          group: memAdmin.group,
+          access: memAdmin.access || []
+        };
+      }
+    }
+
+    if (!user) {
+      const memUser = db.users.find(u =>
+        String(u.nip || '').trim() === nip &&
+        verifyPassword(password, u.password)
+      );
+      if (memUser) {
+        user = {
+          id: memUser.id,
+          nip: memUser.nip,
+          name: memUser.name,
+          role: memUser.role || 'user',
+          office: memUser.office,
+          office2: memUser.office2 || '',
+          unit: memUser.unit || ''
+        };
+      }
+    }
+
+    if (!user) {
+      const memEmp = db.employees.find((e: any) =>
+        String(e.nip || '').trim() === nip &&
+        verifyPassword(password, e.password)
+      );
+      if (memEmp) {
+        user = {
+          id: memEmp.id,
+          nip: memEmp.nip,
+          name: memEmp.name,
+          role: 'user',
+          office: memEmp.office,
+          office2: memEmp.office2 || '',
+          unit: memEmp.unit || ''
+        };
+      }
+    }
+
+    // Direct env admin fallback if not overridden in Admins sheet
+    if (!user && !adminNipFoundInSheet) {
+      const envAdmin = getEnvInitialAdmin();
+      if (envAdmin && envAdmin.nip === nip && verifyPassword(password, envAdmin.password)) {
+        user = {
+          id: envAdmin.id,
+          nip: envAdmin.nip,
+          name: envAdmin.name,
+          role: 'admin',
+          group: envAdmin.group,
+          access: envAdmin.access
+        };
+      }
     }
 
     if (user) {
@@ -540,6 +936,7 @@ async function startServer() {
       return res.status(400).json({ success: false, message: 'Data tidak lengkap' });
     }
 
+    const hashedNewPassword = hashPassword(newPassword);
     let passwordUpdated = false;
     if (doc) {
       try {
@@ -548,10 +945,10 @@ async function startServer() {
         let userNip = null;
         if (sheet) {
           const rows = await sheet.getRows();
-          const userRow = rows.find(r => r.get('id') === id && String(r.get('password')) === String(oldPassword));
+          const userRow = rows.find(r => String(r.get('id')) === String(id) && verifyPassword(oldPassword, r.get('password')));
           
           if (userRow) {
-            userRow.set('password', newPassword);
+            userRow.set('password', hashedNewPassword);
             await userRow.save();
             passwordUpdated = true;
             userNip = userRow.get('nip'); // Capture NIP to sync with Employees
@@ -563,14 +960,27 @@ async function startServer() {
                 const empRows = await empSheet.getRows();
                 const empRow = empRows.find(r => r.get('nip') === userNip);
                 if (empRow) {
-                  empRow.set('password', newPassword);
+                  empRow.set('password', hashedNewPassword);
                   await empRow.save();
                 }
               }
             }
-          } else {
-            return res.status(400).json({ success: false, message: 'Password lama salah' });
+          } else if (role !== 'admin') {
+            // Check Employees sheet directly if user logged in via Employees fallback
+            const empSheet = await getSheet('Employees');
+            if (empSheet) {
+              const empRows = await empSheet.getRows();
+              const empRow = empRows.find(r => String(r.get('id')) === String(id) && verifyPassword(oldPassword, r.get('password')));
+              if (empRow) {
+                empRow.set('password', hashedNewPassword);
+                await empRow.save();
+                passwordUpdated = true;
+              }
+            }
           }
+        }
+        if (!passwordUpdated) {
+          return res.status(400).json({ success: false, message: 'Password lama salah' });
         }
       } catch (error) {
         console.error('Error changing password:', error);
@@ -579,20 +989,28 @@ async function startServer() {
     }
 
     if (!passwordUpdated) {
-      const user = db.users.find(u => String(u.id) === String(id));
+      const targetList = role === 'admin' ? db.admins : db.users;
+      const user = targetList.find(u => String(u.id) === String(id));
       if (user) {
-        if (user.password === oldPassword) {
-          user.password = newPassword;
+        if (verifyPassword(oldPassword, user.password)) {
+          user.password = hashedNewPassword;
           passwordUpdated = true;
-          // Sync with local employees db as well if mock
           if (role !== 'admin' && user.nip) {
             const emp = db.employees.find(e => e.nip === user.nip);
             if (emp) {
-              (emp as any).password = newPassword;
+              (emp as any).password = hashedNewPassword;
             }
           }
         } else {
           return res.status(400).json({ success: false, message: 'Password lama salah' });
+        }
+      } else if (role !== 'admin') {
+        const emp = db.employees.find(e => String(e.id) === String(id));
+        if (emp && verifyPassword(oldPassword, emp.password)) {
+          emp.password = hashedNewPassword;
+          passwordUpdated = true;
+        } else {
+          return res.status(404).json({ success: false, message: 'Pengguna tidak ditemukan' });
         }
       } else {
         return res.status(404).json({ success: false, message: 'Pengguna tidak ditemukan' });
@@ -677,7 +1095,7 @@ async function startServer() {
       name,
       email,
       role: 'user',
-      password,
+      password: hashPassword(password),
       gender,
       cluster,
       unit,
@@ -1099,15 +1517,21 @@ async function startServer() {
     }
 
     if (!foundUser) {
-      const user = db.users.find(u => u.email === email);
-      if (user) {
-        foundUser = user;
-        userType = 'user';
+      const admin = db.admins.find(a => a.email === email);
+      if (admin) {
+        foundUser = admin;
+        userType = 'admin';
       } else {
-        const emp = db.employees.find(e => e.email === email);
-        if (emp) {
-          foundUser = emp;
-          userType = 'employee';
+        const user = db.users.find(u => u.email === email);
+        if (user) {
+          foundUser = user;
+          userType = 'user';
+        } else {
+          const emp = db.employees.find(e => e.email === email);
+          if (emp) {
+            foundUser = emp;
+            userType = 'employee';
+          }
         }
       }
     }
@@ -1221,6 +1645,7 @@ async function startServer() {
     }
 
     // Update password
+    const hashedNewPassword = hashPassword(newPassword);
     let passwordUpdated = false;
     if (doc) {
       try {
@@ -1235,7 +1660,7 @@ async function startServer() {
             const rows = await sheet.getRows();
             const userRow = rows.find(r => r.get('id') === userId);
             if (userRow) {
-              userRow.set('password', newPassword);
+              userRow.set('password', hashedNewPassword);
               await userRow.save();
               passwordUpdated = true;
               
@@ -1247,7 +1672,7 @@ async function startServer() {
                     const empRows = await empSheet.getRows();
                     const empRow = empRows.find(r => r.get('nip') === userNip);
                     if (empRow) {
-                      empRow.set('password', newPassword);
+                      empRow.set('password', hashedNewPassword);
                       await empRow.save();
                     }
                   }
@@ -1267,17 +1692,23 @@ async function startServer() {
     }
 
     if (!passwordUpdated) {
-      // Update mock DB
-      if (userType === 'admin' || userType === 'user') {
+      // Update in-memory DB
+      if (userType === 'admin') {
+        const admin = db.admins.find(a => String(a.id) === String(userId));
+        if (admin) {
+          admin.password = hashedNewPassword;
+          passwordUpdated = true;
+        }
+      } else if (userType === 'user') {
         const user = db.users.find(u => u.id.toString() === userId);
         if (user) {
-          user.password = newPassword;
+          user.password = hashedNewPassword;
           passwordUpdated = true;
         }
       } else if (userType === 'employee') {
         const emp = db.employees.find(e => e.id === userId);
         if (emp) {
-          (emp as any).password = newPassword;
+          (emp as any).password = hashedNewPassword;
           passwordUpdated = true;
         }
       }

@@ -121,27 +121,14 @@ export default function AdminEmployees() {
           if (data.length > 0) {
             setAdmins(data);
           } else {
-            // Fallback to local storage or mock
             const savedAdmins = localStorage.getItem('adminsData');
-            if (savedAdmins) {
-              setAdmins(JSON.parse(savedAdmins));
-            } else {
-              setAdmins([
-                { id: "1", name: "Super Admin", nip: "000000", email: "super@admin.com", phone: "081234567890", group: "Superadmin", isActive: true, access: ["Absensi", "Master Data", "Sistem"] }
-              ]);
-            }
+            setAdmins(savedAdmins ? JSON.parse(savedAdmins) : []);
           }
         }
       } catch (error) {
         console.error('Failed to fetch admins:', error);
         const savedAdmins = localStorage.getItem('adminsData');
-        if (savedAdmins) {
-          setAdmins(JSON.parse(savedAdmins));
-        } else {
-          setAdmins([
-            { id: "1", name: "Super Admin", nip: "000000", email: "super@admin.com", phone: "081234567890", group: "Superadmin", isActive: true, access: ["Absensi", "Master Data", "Sistem"] }
-          ]);
-        }
+        setAdmins(savedAdmins ? JSON.parse(savedAdmins) : []);
       }
     };
     fetchAdmins();
@@ -218,8 +205,7 @@ export default function AdminEmployees() {
         email: newEmpEmail,
         gender: newEmpGender,
         cluster: newEmpCluster,
-        unit: newEmpUnit,
-        password: "123456" // Default password
+        unit: newEmpUnit
       };
       
       try {
@@ -230,13 +216,14 @@ export default function AdminEmployees() {
           },
           body: JSON.stringify(newEmployee),
         });
+        const resData = await response.json().catch(() => ({}));
 
         if (response.ok) {
           const updatedEmployees = [...employees, newEmployee];
           setEmployees(updatedEmployees);
           localStorage.setItem('employeesData', JSON.stringify(updatedEmployees));
           
-          toast.success("Karyawan berhasil ditambahkan dengan password default: 123456");
+          toast.success(resData.message || "Karyawan berhasil ditambahkan");
           
           setNewEmpName("");
           setNewEmpNip("");
@@ -348,8 +335,7 @@ export default function AdminEmployees() {
           email: row.Email || row.email || "",
           gender: row.Gender || row.gender || row["Jenis Kelamin"] || "",
           cluster: row.Klaster || row.cluster || "",
-          unit: row.Unit || row.unit || "",
-          password: "123456"
+          unit: row.Unit || row.unit || ""
         })).filter(emp => emp.name && emp.nip);
 
         if (formattedEmployees.length === 0) {
@@ -822,7 +808,7 @@ export default function AdminEmployees() {
                           <li>Sangat disarankan memakai <strong>Format Template Excel</strong> di atas.</li>
                           <li>Pastikan kolom NIP diformat sebagai <kbd className="px-1 py-0.5 bg-emerald-100 rounded text-[10px]">Text</kbd> (atau awali dengan petik satu <code>'198...</code>) agar angkanya tidak terpotong.</li>
                           <li>File harus berekstensi .xlsx atau .xls</li>
-                          <li>Password default saat mengunggah karyawan akan diatur otomatis menjadi <strong>123456</strong>.</li>
+                          <li>Password awal karyawan mengikuti konfigurasi environment server (<code>DEFAULT_EMPLOYEE_PASSWORD</code>), atau karyawan dapat membuat password melalui menu <strong>Daftar</strong>.</li>
                         </ul>
                       </div>
                     </div>
@@ -936,13 +922,13 @@ export default function AdminEmployees() {
                       <Input 
                         id="emp-email" 
                         type="email"
-                        placeholder="email@puskesmas.com" 
+                        placeholder="nama@contoh.com" 
                         value={newEmpEmail}
                         onChange={(e) => setNewEmpEmail(e.target.value)}
                       />
                     </div>
                     <div className="p-3 bg-amber-50 text-amber-800 text-sm rounded-md border border-amber-200">
-                      <strong>Catatan:</strong> Password default untuk karyawan baru adalah <strong>123456</strong>
+                      <strong>Catatan:</strong> Password awal karyawan mengikuti konfigurasi server (<code>DEFAULT_EMPLOYEE_PASSWORD</code>), atau karyawan dapat membuat password melalui menu <strong>Daftar</strong>.
                     </div>
                   </div>
                   <DialogFooter>
@@ -1459,7 +1445,7 @@ export default function AdminEmployees() {
                         <Input 
                           id="admin-email" 
                           type="email"
-                          placeholder="email@puskesmas.com" 
+                          placeholder="nama@contoh.com" 
                           value={newAdminEmail}
                           onChange={(e) => setNewAdminEmail(e.target.value)}
                         />

@@ -339,7 +339,7 @@ export default function UserProfile() {
           </div>
           <div>
             <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Email</p>
-            <p className="font-medium">{employeeData?.email || user.email || 'pegawai@puskesmas.com'}</p>
+            <p className="font-medium">{employeeData?.email || user.email || '-'}</p>
           </div>
         </CardContent>
       </Card>
