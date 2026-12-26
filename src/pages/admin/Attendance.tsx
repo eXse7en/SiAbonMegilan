@@ -46,6 +46,11 @@ export interface Shift {
   name: string;
   startTime?: string;
   endTime?: string;
+  fridayEndTime?: string;
+  saturdayEndTime?: string;
+  checkInAfterMinutes?: number | string;
+  isOffSunday?: boolean;
+  isOffHoliday?: boolean;
   isActive?: boolean;
 }
 
@@ -142,11 +147,17 @@ export default function AdminAttendance() {
   const [startDate, setStartDate] = useState(firstDayOfMonth);
   const [endDate, setEndDate] = useState(lastDayOfMonth);
 
+  const parseLocalDate = (dateStr: string) => {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, (m || 1) - 1, d || 1);
+  };
+
   // Generate dates array for the table header
   const getDatesInRange = (start: string, end: string) => {
-    const dateArray = [];
-    let currentDate = new Date(start);
-    const stopDate = new Date(end);
+    const dateArray: string[] = [];
+    if (!start || !end) return dateArray;
+    const currentDate = parseLocalDate(start);
+    const stopDate = parseLocalDate(end);
     while (currentDate <= stopDate) {
       dateArray.push(format(new Date(currentDate), 'yyyy-MM-dd'));
       currentDate.setDate(currentDate.getDate() + 1);
@@ -175,8 +186,16 @@ export default function AdminAttendance() {
           console.error('Failed auto-checkout check', e);
         }
       }
+
+      // Fetch 3 extra days prior to startDate to accurately detect cross-month consecutive S/D streaks
+      let fetchStartDate = startDate;
+      if (startDate) {
+        const prevObj = parseLocalDate(startDate);
+        prevObj.setDate(prevObj.getDate() - 3);
+        fetchStartDate = format(prevObj, 'yyyy-MM-dd');
+      }
       
-      const response = await fetch(`/api/attendance?startDate=${startDate}&endDate=${endDate}`);
+      const response = await fetch(`/api/attendance?startDate=${fetchStartDate}&endDate=${endDate}`);
       if (response.ok) {
         const data = await response.json();
         setAttendanceData(data);
@@ -251,35 +270,43 @@ export default function AdminAttendance() {
     return h * 60 + m;
   };
 
-  const getShiftForTime = (timeMinutes: number, unit?: string) => {
-    if (!shifts || shifts.length === 0) return { name: "Pagi", start: 8 * 60, end: 16 * 60, tolerance: parseInt(absensiSettings.tolerance || '15') };
+  const getShiftForTime = (timeMinutes: number, unit?: string, shiftName?: string, dateStr?: string) => {
+    const defaultTol = (absensiSettings?.tolerance !== undefined && absensiSettings?.tolerance !== '' && !isNaN(Number(absensiSettings.tolerance)))
+      ? parseInt(String(absensiSettings.tolerance), 10)
+      : 15;
+    if (!shifts || shifts.length === 0) return { name: "Pagi", start: 8 * 60, end: 16 * 60, tolerance: isNaN(defaultTol) ? 15 : defaultTol };
     
     const activeShiftsRaw = shifts.filter(s => s.isActive);
-    const specificShifts = activeShiftsRaw.filter(s => s.unit && s.unit === unit);
-    const generalShifts = activeShiftsRaw.filter(s => !s.unit || s.unit === 'none' || s.unit === '');
-    
-    const activeShifts = specificShifts.length > 0 ? specificShifts : generalShifts;
-    if (activeShifts.length === 0) return { name: "Pagi", start: 8 * 60, end: 16 * 60, tolerance: parseInt(absensiSettings.tolerance || '15') };
+    const exactShift = shiftName ? (activeShiftsRaw.find(s => s.name === shiftName) || shifts.find(s => s.name === shiftName)) : undefined;
 
-    let bestShift = activeShifts[0];
-    let minDiff = Infinity;
-    
-    // Evaluate closest shift start time
-    activeShifts.forEach(shift => {
-      const startMinutes = parseTime(shift.startTime);
-      let diff = Math.abs(timeMinutes - startMinutes);
-      // handling wrapping across midnight
-      if (diff > 720) diff = 1440 - diff;
+    let bestShift = exactShift;
+    if (!bestShift) {
+      const specificShifts = activeShiftsRaw.filter(s => s.unit && s.unit === unit);
+      const generalShifts = activeShiftsRaw.filter(s => !s.unit || s.unit === 'none' || s.unit === '');
       
-      if (diff < minDiff) {
-        minDiff = diff;
-        bestShift = shift;
-      }
-    });
+      const activeShifts = specificShifts.length > 0 ? specificShifts : generalShifts;
+      if (activeShifts.length === 0) return { name: "Pagi", start: 8 * 60, end: 16 * 60, tolerance: isNaN(defaultTol) ? 15 : defaultTol };
 
-    const now = getServerTime();
-    const day = now.getDay();
-    let endTimeStr = bestShift.endTime;
+      bestShift = activeShifts[0];
+      let minDiff = Infinity;
+      
+      // Evaluate closest shift start time
+      activeShifts.forEach(shift => {
+        const startMinutes = parseTime(shift.startTime || '');
+        let diff = Math.abs(timeMinutes - startMinutes);
+        // handling wrapping across midnight
+        if (diff > 720) diff = 1440 - diff;
+        
+        if (diff < minDiff) {
+          minDiff = diff;
+          bestShift = shift;
+        }
+      });
+    }
+
+    const refDate = dateStr ? parseLocalDate(dateStr) : getServerTime();
+    const day = refDate.getDay();
+    let endTimeStr = bestShift.endTime || '';
     if (day === 5 && bestShift.fridayEndTime) {
       endTimeStr = bestShift.fridayEndTime;
     } else if (day === 6 && bestShift.saturdayEndTime) {
@@ -293,14 +320,22 @@ export default function AdminAttendance() {
 
     return {
       name: bestShift.name,
-      start: parseTime(bestShift.startTime),
+      start: parseTime(bestShift.startTime || ''),
       end: parseTime(endTimeStr),
       tolerance: isNaN(parsedTol) ? 15 : parsedTol
     };
   };
 
+  const isLeaveOrAlphaRecord = (record: AttendanceRecord | null) => {
+    if (!record) return false;
+    const t = String(record.type || '').toLowerCase().trim();
+    const s = String(record.status || '').toLowerCase().trim();
+    const leaveTokens = ['izin', 'ijin', 'sakit', 'cuti', 'dinas_luar', 'dinas luar', 'pending', 'alpha', 'alpa'];
+    return leaveTokens.includes(t) || leaveTokens.includes(s);
+  };
+
   const isDateInLeaveRange = (leaveRecord: AttendanceRecord | null, checkDateStr: string) => {
-    if (!leaveRecord || (leaveRecord.type !== 'izin' && leaveRecord.type !== 'sakit' && leaveRecord.type !== 'Cuti' && leaveRecord.type !== 'dinas_luar' && leaveRecord.type !== 'pending' && !['izin', 'Sakit', 'Cuti', 'Dinas Luar', 'pending'].includes(leaveRecord.status))) return false;
+    if (!isLeaveOrAlphaRecord(leaveRecord) || !leaveRecord) return false;
     
     const startDateVal = leaveRecord.date;
     const endDateVal = (leaveRecord.location as { endDate?: string })?.endDate || startDateVal;
@@ -428,17 +463,74 @@ export default function AdminAttendance() {
   // Process attendance data for Bulanan
 
   const getLeaveDayNumber = (leaveRecord: AttendanceRecord, checkDateStr: string) => {
-    const startObj = new Date(leaveRecord.date);
-    const checkObj = new Date(checkDateStr);
-    const diffTime = Math.abs(checkObj.getTime() - startObj.getTime());
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)); 
-    return diffDays + 1; // 1-indexed day (first day is day 1)
+    const startObj = parseLocalDate(leaveRecord.date);
+    const checkObj = parseLocalDate(checkDateStr);
+    const diffTime = checkObj.getTime() - startObj.getTime();
+    const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24)); 
+    return Math.max(1, diffDays + 1); // 1-indexed day (first day is day 1)
+  };
+
+  const resolveLeaveCode = (leaveRecord: AttendanceRecord) => {
+    const statusLower = String(leaveRecord.status || '').toLowerCase().trim();
+    const typeLower = String(leaveRecord.type || '').toLowerCase().trim();
+    if (statusLower === 'pending') return 'P';
+    if (statusLower === 'alpha' || statusLower === 'alpa' || typeLower === 'alpha' || typeLower === 'alpa') return 'A';
+    if (statusLower === 'izin' || statusLower === 'ijin' || typeLower === 'izin' || typeLower === 'ijin') return 'I';
+    if (statusLower === 'sakit' || typeLower === 'sakit') return 'S';
+    if (statusLower === 'cuti' || typeLower === 'cuti') return 'C';
+    if (statusLower === 'dinas luar' || statusLower === 'dinas_luar' || typeLower === 'dinas_luar' || typeLower === 'dinas luar') return 'D';
+    return leaveRecord.status?.[0]?.toUpperCase() || 'M';
+  };
+
+  const isLateCheckInRecord = (inRecord: AttendanceRecord, dateStr: string, empUnit?: string) => {
+    if (inRecord.status === 'Hadir (Telat)') return true;
+    if (inRecord.status === 'Hadir (Ganti Jaga)') return false;
+    if (!inRecord.time || inRecord.time === '-') return false;
+    const t = parseTime(inRecord.time);
+    const shift = getShiftForTime(t, empUnit, inRecord.shift, dateStr);
+    let diff = t - shift.start;
+    if (diff < -720) diff += 1440; // handle check-in right after midnight for night shift
+    return diff > shift.tolerance;
   };
 
   const bulananData = employees.map(emp => {
     const empAttendance = attendanceData.filter(a => a.nip === emp.nip);
-    const attendanceMap: Record<string, { code: string; label?: string; hours: number; color?: string; bgColor?: string; onlyIn?: boolean } | string> = {};
+    const attendanceMap: Record<string, { code: string; label?: string; hours: number; color?: string; bgColor?: string; onlyIn?: boolean; isLate?: boolean; isCappedOut?: boolean } | string> = {};
     let totalHoursCount = 0;
+
+    // Seed consecutive S/D streaks from up to 3 days before dates[0] for cross-month leave accuracy
+    let streakS = 0;
+    let streakD = 0;
+    if (dates.length > 0) {
+      const startObj = parseLocalDate(dates[0]);
+      for (let offset = 3; offset >= 1; offset--) {
+        const prevObj = new Date(startObj);
+        prevObj.setDate(prevObj.getDate() - offset);
+        const prevStr = format(prevObj, 'yyyy-MM-dd');
+        const prevLeave = empAttendance.find(a => a.status !== 'Ditolak' && isDateInLeaveRange(a, prevStr));
+        const prevCode = prevLeave ? resolveLeaveCode(prevLeave) : '-';
+        if (prevCode === 'S') {
+          streakS += 1;
+          streakD = 0;
+        } else if (prevCode === 'D') {
+          streakD += 1;
+          streakS = 0;
+        } else {
+          streakS = 0;
+          streakD = 0;
+        }
+      }
+    }
+
+    let countS = 0;
+    let countC = 0;
+    let countI = 0;
+    let countA = 0;
+    let countD = 0;
+    let countMOnTime = 0;
+    let countLate = 0;
+    let countedS = 0;
+    let countedD = 0;
 
     dates.forEach(date => {
       // Find normal IN/OUT records for the exact date
@@ -448,36 +540,23 @@ export default function AdminAttendance() {
       const inRecord = exactRecords.find(a => a.type === 'in');
       let outRecord = exactRecords.find(a => a.type === 'out');
       
-      // Find a multi-day (or single day) leave record that covers this date (exclude rejected leaves)
+      // Find a multi-day (or single day) leave/alpha record that covers this date (exclude rejected leaves)
       const leaveRecord = empAttendance.find(a => a.status !== 'Ditolak' && isDateInLeaveRange(a, date));
 
-      let statusInfo = { code: '-', hours: 0, onlyIn: false, bgColor: '' };
+      let statusInfo = { code: '-', hours: 0, onlyIn: false, bgColor: '', isLate: false, isCappedOut: false };
 
       if (leaveRecord) {
-        if (leaveRecord.status === 'pending') {
-          statusInfo.code = 'P';
+        const leaveCode = resolveLeaveCode(leaveRecord);
+        statusInfo.code = leaveCode;
+        if (leaveCode === 'P' || leaveCode === 'A') {
           statusInfo.hours = 0;
-        } else if (leaveRecord.status === 'izin' || leaveRecord.type === 'izin') {
-          statusInfo.code = 'I';
+        } else if (leaveCode === 'S' || leaveCode === 'D') {
+          const nextStreak = leaveCode === 'S' ? streakS + 1 : streakD + 1;
+          statusInfo.hours = nextStreak <= 3 ? (6 + 25/60) : 0;
+        } else {
           const dayNumber = getLeaveDayNumber(leaveRecord, date);
           statusInfo.hours = dayNumber <= 3 ? (6 + 25/60) : 0;
         }
-        else if (leaveRecord.status === 'Sakit' || leaveRecord.type === 'sakit') {
-          statusInfo.code = 'S';
-          const dayNumber = getLeaveDayNumber(leaveRecord, date);
-          statusInfo.hours = dayNumber <= 3 ? (6 + 25/60) : 0;
-        }
-        else if (leaveRecord.status === 'Cuti' || leaveRecord.type === 'Cuti') {
-          statusInfo.code = 'C';
-          const dayNumber = getLeaveDayNumber(leaveRecord, date);
-          statusInfo.hours = dayNumber <= 3 ? (6 + 25/60) : 0;
-        }
-        else if (leaveRecord.status === 'Dinas Luar' || leaveRecord.type === 'dinas_luar') {
-          statusInfo.code = 'D';
-          const dayNumber = getLeaveDayNumber(leaveRecord, date);
-          statusInfo.hours = dayNumber <= 3 ? (6 + 25/60) : 0;
-        }
-        else statusInfo.code = leaveRecord.status?.[0] || 'M';
       } else if (inRecord) {
         if (inRecord.status === 'pending_telat') {
           statusInfo.code = 'P';
@@ -487,18 +566,15 @@ export default function AdminAttendance() {
           statusInfo.code = '-';
           statusInfo.hours = 0;
         } else {
-          statusInfo.code = 'M';
+          const isLate = isLateCheckInRecord(inRecord, date, emp.unit);
+          statusInfo.code = isLate ? 'MT' : 'M';
+          statusInfo.isLate = isLate;
           
           // Handle cross-midnight out record from the next day if missing today
           if (!outRecord) {
-            const dateParts = date.split('-');
-            const dateObj = new Date(parseInt(dateParts[0]), parseInt(dateParts[1]) - 1, parseInt(dateParts[2]));
+            const dateObj = parseLocalDate(date);
             const nextDay = new Date(dateObj.getTime() + 86400000);
-            const nextDayStr = [
-                   nextDay.getFullYear(),
-                   String(nextDay.getMonth() + 1).padStart(2, '0'),
-                   String(nextDay.getDate()).padStart(2, '0')
-            ].join('-');
+            const nextDayStr = format(nextDay, 'yyyy-MM-dd');
             const nextDayOut = empAttendance.find(a => a.date === nextDayStr && a.type === 'out');
             const nextDayIn = empAttendance.find(a => a.date === nextDayStr && a.type === 'in');
             if (nextDayOut && !nextDayIn) {
@@ -506,18 +582,21 @@ export default function AdminAttendance() {
             }
           }
 
-          if (outRecord) {
+          if (outRecord && outRecord.time) {
             // Calculate duration between inRecord.time and outRecord.time
-            let inParts = inRecord.time.split(/[:.]/);
-            let outParts = outRecord.time.split(/[:.]/);
+            const inParts = (inRecord.time || '').split(/[:.]/);
+            const outParts = (outRecord.time || '').split(/[:.]/);
             if (inParts.length >= 2 && outParts.length >= 2) {
-               let inH = parseInt(inParts[0]), inM = parseInt(inParts[1]);
-               let outH = parseInt(outParts[0]), outM = parseInt(outParts[1]);
+               const inH = parseInt(inParts[0]), inM = parseInt(inParts[1]);
+               const outH = parseInt(outParts[0]), outM = parseInt(outParts[1]);
                let durationH = outH - inH + (outM - inM) / 60;
                if (durationH < 0) durationH += 24; // Cross midnight
                statusInfo.hours = Number(durationH.toFixed(2));
             }
             statusInfo.onlyIn = false;
+            if (isLate) {
+              statusInfo.bgColor = 'bg-lime-50 dark:bg-lime-900/20';
+            }
           } else {
             // Only 'in' record
             statusInfo.hours = 6;
@@ -528,14 +607,9 @@ export default function AdminAttendance() {
       } else if (outRecord) {
          // Check if this outRecord belongs to yesterday's inRecord.
          // If it does, we shouldn't mark it as 'M' today.
-         const dateParts = date.split('-');
-         const dateObj = new Date(parseInt(dateParts[0]), parseInt(dateParts[1]) - 1, parseInt(dateParts[2]));
+         const dateObj = parseLocalDate(date);
          const prevDay = new Date(dateObj.getTime() - 86400000);
-         const prevDayStr = [
-             prevDay.getFullYear(),
-             String(prevDay.getMonth() + 1).padStart(2, '0'),
-             String(prevDay.getDate()).padStart(2, '0')
-         ].join('-');
+         const prevDayStr = format(prevDay, 'yyyy-MM-dd');
          
          const prevDayIn = empAttendance.find(a => a.date === prevDayStr && a.type === 'in');
          if (prevDayIn) {
@@ -544,16 +618,63 @@ export default function AdminAttendance() {
              statusInfo.code = 'M';
          }
       }
+
+      // Update monthly summary counters and consecutive S/D streaks
+      if (statusInfo.code === 'S') {
+        countS += 1;
+        streakS += 1;
+        streakD = 0;
+        if (streakS <= 3) {
+          countedS += 1;
+        } else {
+          statusInfo.isCappedOut = true;
+        }
+      } else if (statusInfo.code === 'D') {
+        countD += 1;
+        streakD += 1;
+        streakS = 0;
+        if (streakD <= 3) {
+          countedD += 1;
+        } else {
+          statusInfo.isCappedOut = true;
+        }
+      } else {
+        streakS = 0;
+        streakD = 0;
+        if (statusInfo.code === 'C') countC += 1;
+        else if (statusInfo.code === 'I') countI += 1;
+        else if (statusInfo.code === 'A') countA += 1;
+        else if (statusInfo.code === 'MT') countLate += 1;
+        else if (statusInfo.code === 'M') countMOnTime += 1;
+      }
       
       attendanceMap[date] = statusInfo;
       totalHoursCount += statusInfo.hours;
     });
+
+    const countMTotal = countMOnTime + countLate;
+    const jumlahKehadiran = countMTotal + countedD + countedS;
     
     return {
       nama: emp.name,
       nip: emp.nip,
       totalHours: Number(totalHoursCount.toFixed(2)) + " jam",
-      attendance: attendanceMap
+      attendance: attendanceMap,
+      counts: {
+        S: countS,
+        C: countC,
+        I: countI,
+        A: countA,
+        D: countD,
+        M: countMTotal,
+        MOnTime: countMOnTime,
+        T: countLate,
+        countedS,
+        countedD,
+        excessS: countS - countedS,
+        excessD: countD - countedD,
+        jumlahKehadiran
+      }
     };
   });
 
@@ -566,13 +687,19 @@ export default function AdminAttendance() {
       case 'Hadir':
       case 'Hadir (Ganti Jaga)':
         return 'text-emerald-600 font-medium';
+      case 'MT':
+      case 'Mᵀ':
+        return 'text-emerald-700 font-semibold';
       case 'Hadir (Telat)':
       case 'Hadir (Pulang Cepat)':
         return 'text-amber-600 font-medium';
       case 'Menunggu Persetujuan (Telat)':
         return 'text-rose-500 font-medium';
       case 'Ditolak (Telat)':
-        return 'text-red-600 font-medium';
+      case 'A':
+      case 'Alpha':
+      case 'Alpa':
+        return 'text-red-600 font-semibold';
       case 'C':
       case 'Cuti':
         return 'text-amber-600 font-medium';
@@ -593,13 +720,24 @@ export default function AdminAttendance() {
     }
   };
 
+  const renderAttendanceCode = (code: string) => {
+    if (code === 'MT' || code === 'Mᵀ') {
+      return (
+        <span className="inline-flex items-start font-semibold text-emerald-700 dark:text-emerald-400">
+          M<sup className="text-[9px] font-bold text-amber-600 dark:text-amber-400 leading-none ml-[1px] -top-[0.35em]">T</sup>
+        </span>
+      );
+    }
+    return <span className={getStatusColor(code)}>{code}</span>;
+  };
+
   // State for Analisa Data Filter
   const [selectedMonth, setSelectedMonth] = useState(getServerTime().getMonth().toString());
   const [selectedYear, setSelectedYear] = useState(getServerTime().getFullYear().toString());
   
   const filteredAttendance = useMemo(() => {
     return attendanceData.filter(a => {
-      const date = new Date(a.date);
+      const date = parseLocalDate(a.date);
       return date.getMonth().toString() === selectedMonth && date.getFullYear().toString() === selectedYear;
     });
   }, [attendanceData, selectedMonth, selectedYear]);
@@ -625,10 +763,8 @@ export default function AdminAttendance() {
       
       dayAtt.forEach(a => {
         if (a.type === 'in' && a.status !== 'pending_telat' && a.status !== 'Ditolak') {
-          const t = parseTime(a.time);
           const empUnit = employees.find(e => e.nip === a.nip)?.unit;
-          const shift = getShiftForTime(t, empUnit);
-          if (t <= shift.start + shift.tolerance && a.status !== 'Hadir (Telat)') {
+          if (!isLateCheckInRecord(a, date, empUnit)) {
             hadir++;
           } else {
             terlambat++;
@@ -637,7 +773,7 @@ export default function AdminAttendance() {
       });
       
       return {
-        date: new Date(date).getDate().toString(),
+        date: parseLocalDate(date).getDate().toString(),
         hadir,
         terlambat
       };
@@ -645,7 +781,7 @@ export default function AdminAttendance() {
 
     // Performa Unit Kerja
     const unitMap: Record<string, { total: number, hadir: number }> = {};
-    const expectedWorkDays = dates.filter(d => new Date(d).getDay() !== 0).length; // Exclude Sundays for a more accurate total
+    const expectedWorkDays = dates.filter(d => parseLocalDate(d).getDay() !== 0).length; // Exclude Sundays for a more accurate total
     
     employees.forEach(emp => {
       const unit = emp.unit || 'Lainnya';
@@ -691,14 +827,15 @@ export default function AdminAttendance() {
       let m0_15 = 0, m16_30 = 0, m30_60 = 0, m60plus = 0;
 
       filteredAttendance.forEach(a => {
-        if (week.dates.includes(a.date) && a.type === 'in') {
-          const t = parseTime(a.time);
+        if (week.dates.includes(a.date) && a.type === 'in' && a.status !== 'pending_telat' && a.status !== 'Ditolak') {
+          const t = parseTime(a.time || '');
           const empUnit = employees.find(e => e.nip === a.nip)?.unit;
-          const shift = getShiftForTime(t, empUnit);
+          const shift = getShiftForTime(t, empUnit, a.shift, a.date);
           
-          if (t > shift.start + shift.tolerance) {
+          if (isLateCheckInRecord(a, a.date, empUnit)) {
             let lateMinutes = t - shift.start;
-            if (lateMinutes < 0) lateMinutes += 1440; // handled midnight cross
+            if (lateMinutes < -720) lateMinutes += 1440; // handled midnight cross
+            if (lateMinutes < 0) lateMinutes = 0;
             
             if (lateMinutes <= 15) m0_15++;
             else if (lateMinutes <= 30) m16_30++;
@@ -728,13 +865,13 @@ export default function AdminAttendance() {
     filteredAttendance.forEach(a => {
       if (!empStats[a.nip]) return;
       
-      const t = parseTime(a.time);
+      const t = parseTime(a.time || '');
       const empUnit = employees.find(e => e.nip === a.nip)?.unit;
-      const shift = getShiftForTime(t, empUnit);
+      const shift = getShiftForTime(t, empUnit, a.shift, a.date);
 
-      if (a.type === 'in') {
+      if (a.type === 'in' && a.status !== 'pending_telat' && a.status !== 'Ditolak') {
         empStats[a.nip].inTimes.push(t - shift.start); // store difference for early birds
-        if (t > shift.start + shift.tolerance) {
+        if (isLateCheckInRecord(a, a.date, empUnit)) {
           empStats[a.nip].lateCount++;
         }
       } else if (a.type === 'out') {
@@ -1033,66 +1170,252 @@ export default function AdminAttendance() {
     window.URL.revokeObjectURL(url);
   };
 
+  const getExcelColLetter = (colNumber: number) => {
+    let letter = '';
+    let num = colNumber;
+    while (num > 0) {
+      const rem = (num - 1) % 26;
+      letter = String.fromCharCode(65 + rem) + letter;
+      num = Math.floor((num - 1) / 26);
+    }
+    return letter;
+  };
+
   const handleDownloadBulanan = async () => {
     const workbook = new ExcelJS.Workbook();
     const worksheet = workbook.addWorksheet('Absensi Bulanan');
 
-    // Add Title
-    worksheet.mergeCells(1, 1, 1, dates.length + 3);
-    worksheet.getCell('A1').value = `Data Absensi Bulanan (${startDate} s/d ${endDate}) - ${puskesmasName}`;
-    worksheet.getCell('A1').font = { size: 14, bold: true };
-    worksheet.getCell('A1').alignment = { horizontal: 'center' };
+    const dayNamesId = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+    const holidaySet = new Set(holidays.map(h => h.date));
+    const fixedLeftCols = 4; // NO, Nama Karyawan, NIP, Total Jam Kerja
+    const dateStartCol = fixedLeftCols + 1;
+    const dateEndCol = fixedLeftCols + dates.length;
+    const summaryHeaders = [
+      { label: 'SAKIT (S)', fill: 'FFD9D9D9', text: 'FF000000' },
+      { label: 'CUTI (C)', fill: 'FFBFDBFE', text: 'FF000000' },
+      { label: 'IZIN (I)', fill: 'FFFFFF00', text: 'FF000000' },
+      { label: 'ALPHA (A)', fill: 'FFFF4D4D', text: 'FFFFFFFF' },
+      { label: 'DINAS LUAR (D)', fill: 'FFFF7F27', text: 'FF000000' },
+      { label: 'MASUK (M)', fill: 'FF22C55E', text: 'FF000000' },
+      { label: 'Hadir Telat (T)', fill: 'FF92D050', text: 'FF000000' },
+      { label: 'JUMLAH KEHADIRAN', fill: 'FFE0F2FE', text: 'FF000000' }
+    ];
+    const totalCols = dateEndCol + summaryHeaders.length;
+    const thinBorder: Partial<ExcelJS.Borders> = {
+      top: { style: 'thin', color: { argb: 'FF334155' } },
+      left: { style: 'thin', color: { argb: 'FF334155' } },
+      bottom: { style: 'thin', color: { argb: 'FF334155' } },
+      right: { style: 'thin', color: { argb: 'FF334155' } }
+    };
 
-    // Add Headers
-    const headerRow = ['Nama Karyawan', 'NIP', 'Total Jam Kerja'];
-    dates.forEach(date => {
-      headerRow.push(new Date(date).getDate().toString());
+    // Title & Period
+    worksheet.mergeCells(1, 1, 1, totalCols);
+    const titleCell = worksheet.getCell(1, 1);
+    titleCell.value = `REKAP ABSENSI KARYAWAN ${puskesmasName.toUpperCase()}`;
+    titleCell.font = { size: 14, bold: true };
+    titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+    worksheet.getRow(1).height = 24;
+
+    worksheet.mergeCells(2, 1, 2, totalCols);
+    const periodCell = worksheet.getCell(2, 1);
+    periodCell.value = `PERIODE ${startDate} s/d ${endDate}`;
+    periodCell.font = { size: 11, bold: true };
+    periodCell.alignment = { horizontal: 'center', vertical: 'middle' };
+    worksheet.getRow(2).height = 20;
+
+    // Header Rows (rows 3-5)
+    worksheet.mergeCells(3, 1, 5, 1);
+    worksheet.mergeCells(3, 2, 5, 2);
+    worksheet.mergeCells(3, 3, 5, 3);
+    worksheet.mergeCells(3, 4, 5, 4);
+    const leftLabels = ['NO', 'NAMA KARYAWAN', 'NIP / NIK', 'TOTAL JAM KERJA'];
+    leftLabels.forEach((lbl, idx) => {
+      const cell = worksheet.getCell(3, idx + 1);
+      cell.value = lbl;
+      cell.font = { bold: true, size: 10 };
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
     });
-    worksheet.getRow(3).values = headerRow;
-    worksheet.getRow(3).font = { bold: true };
-    worksheet.getRow(3).alignment = { horizontal: 'center' };
 
-    // Add Data
-    displayBulanan.forEach((emp) => {
-      const rowData = [emp.nama, emp.nip, emp.totalHours];
-      dates.forEach(date => {
+    if (dates.length > 0) {
+      worksheet.mergeCells(3, dateStartCol, 3, dateEndCol);
+      const hariHeader = worksheet.getCell(3, dateStartCol);
+      hariHeader.value = 'HARI / TANGGAL';
+      hariHeader.font = { bold: true, size: 11 };
+      hariHeader.alignment = { horizontal: 'center', vertical: 'middle' };
+      hariHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF00B0F0' } };
+
+      dates.forEach((dateStr, idx) => {
+        const colIdx = dateStartCol + idx;
+        const d = parseLocalDate(dateStr);
+        const isSunday = d.getDay() === 0;
+        const isHoliday = holidaySet.has(dateStr);
+        const hdrBg = isSunday || isHoliday ? 'FFFCA5A5' : 'FF00B0F0';
+
+        const dayCell = worksheet.getCell(4, colIdx);
+        dayCell.value = dayNamesId[d.getDay()];
+        dayCell.font = { bold: true, size: 9 };
+        dayCell.alignment = { horizontal: 'center', vertical: 'middle', textRotation: 90 };
+        dayCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: hdrBg } };
+
+        const dateCell = worksheet.getCell(5, colIdx);
+        dateCell.value = d.getDate();
+        dateCell.font = { bold: true, size: 10 };
+        dateCell.alignment = { horizontal: 'center', vertical: 'middle' };
+        dateCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: hdrBg } };
+      });
+    }
+
+    summaryHeaders.forEach((sh, idx) => {
+      const colIdx = dateEndCol + 1 + idx;
+      worksheet.mergeCells(3, colIdx, 5, colIdx);
+      const cell = worksheet.getCell(3, colIdx);
+      cell.value = sh.label;
+      cell.font = { bold: true, size: 9, color: { argb: sh.text } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle', textRotation: 90, wrapText: true };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: sh.fill } };
+    });
+
+    worksheet.getRow(3).height = 22;
+    worksheet.getRow(4).height = 56;
+    worksheet.getRow(5).height = 22;
+
+    for (let r = 3; r <= 5; r++) {
+      for (let c = 1; c <= totalCols; c++) {
+        worksheet.getCell(r, c).border = thinBorder;
+      }
+    }
+
+    const startDateColLetter = getExcelColLetter(dateStartCol);
+    const endDateColLetter = getExcelColLetter(dateEndCol);
+
+    // Data rows starting at row 6
+    displayBulanan.forEach((emp, empIdx) => {
+      const rowNum = 6 + empIdx;
+      const row = worksheet.getRow(rowNum);
+      row.height = 19;
+
+      const noCell = row.getCell(1);
+      noCell.value = empIdx + 1;
+      noCell.alignment = { horizontal: 'center', vertical: 'middle' };
+      noCell.border = thinBorder;
+
+      const nameCell = row.getCell(2);
+      nameCell.value = emp.nama;
+      nameCell.alignment = { horizontal: 'left', vertical: 'middle' };
+      nameCell.border = thinBorder;
+
+      const nipCell = row.getCell(3);
+      nipCell.value = emp.nip;
+      nipCell.numFmt = '@';
+      nipCell.alignment = { horizontal: 'center', vertical: 'middle' };
+      nipCell.border = thinBorder;
+
+      const hoursCell = row.getCell(4);
+      hoursCell.value = emp.totalHours;
+      hoursCell.alignment = { horizontal: 'center', vertical: 'middle' };
+      hoursCell.border = thinBorder;
+
+      dates.forEach((date, dIdx) => {
+        const colIdx = dateStartCol + dIdx;
+        const cell = row.getCell(colIdx);
         const attInfo = emp.attendance[date as keyof typeof emp.attendance];
-        if (typeof attInfo === 'string') {
-           rowData.push(attInfo || '-');
-        } else if (attInfo) {
-           rowData.push((attInfo as { code: string }).code || '-');
+        const code = typeof attInfo === 'string' ? (attInfo || '-') : (attInfo?.code || '-');
+        const onlyIn = typeof attInfo === 'object' && attInfo !== null ? Boolean(attInfo.onlyIn) : false;
+
+        if (code === 'MT' || code === 'Mᵀ') {
+          cell.value = {
+            richText: [
+              { text: 'M', font: { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF000000' } } },
+              { text: 'T', font: { name: 'Calibri', size: 8, bold: true, vertAlign: 'superscript', color: { argb: 'FF9A3412' } } }
+            ]
+          };
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: onlyIn ? 'FFFEF08A' : 'FFA3E635' }
+          };
         } else {
-           rowData.push('-');
+          cell.value = code;
+          let fillArgb = 'FFFECACA'; // '-' default soft red
+          let fontArgb = 'FF000000';
+          if (code === 'M') {
+            fillArgb = onlyIn ? 'FFFEF08A' : 'FF4ADE80';
+          } else if (code === 'D') {
+            fillArgb = 'FF60A5FA';
+          } else if (code === 'I') {
+            fillArgb = 'FFFDE047';
+          } else if (code === 'S') {
+            fillArgb = 'FFF0ABFC';
+          } else if (code === 'C') {
+            fillArgb = 'FFCBD5E1';
+          } else if (code === 'A') {
+            fillArgb = 'FFFF4D4D';
+            fontArgb = 'FFFFFFFF';
+          } else if (code === 'P') {
+            fillArgb = 'FFFED7AA';
+          }
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
+          cell.font = { bold: true, size: 10, color: { argb: fontArgb } };
+        }
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = thinBorder;
+      });
+
+      const rangeRef = `${startDateColLetter}${rowNum}:${endDateColLetter}${rowNum}`;
+      const summaryValues: Array<ExcelJS.CellValue> = dates.length > 0
+        ? [
+            { formula: `COUNTIF(${rangeRef},"S")`, result: emp.counts.S },
+            { formula: `COUNTIF(${rangeRef},"C")`, result: emp.counts.C },
+            { formula: `COUNTIF(${rangeRef},"I")`, result: emp.counts.I },
+            { formula: `COUNTIF(${rangeRef},"A")`, result: emp.counts.A },
+            { formula: `COUNTIF(${rangeRef},"D")`, result: emp.counts.D },
+            { formula: `COUNTIF(${rangeRef},"M")+COUNTIF(${rangeRef},"MT")`, result: emp.counts.M },
+            { formula: `COUNTIF(${rangeRef},"MT")`, result: emp.counts.T },
+            emp.counts.jumlahKehadiran
+          ]
+        : [0, 0, 0, 0, 0, 0, 0, 0];
+
+      summaryValues.forEach((val, sIdx) => {
+        const cell = row.getCell(dateEndCol + 1 + sIdx);
+        cell.value = val;
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.font = { bold: sIdx >= 5, size: 10 };
+        cell.border = thinBorder;
+        if (sIdx === 7) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF0F9FF' } };
         }
       });
-      const row = worksheet.addRow(rowData);
-      
-      // Center align the attendance status
-      for (let i = 4; i <= dates.length + 3; i++) {
-        row.getCell(i).alignment = { horizontal: 'center' };
-      }
     });
 
-    // Add Legend
-    const lastRow = worksheet.lastRow ? worksheet.lastRow.number : 3;
+    // Legend
+    const lastRow = Math.max(5, 5 + displayBulanan.length);
     worksheet.getCell(lastRow + 2, 1).value = 'Keterangan:';
-    worksheet.getCell(lastRow + 3, 1).value = 'M = Masuk/Hadir';
-    worksheet.getCell(lastRow + 4, 1).value = 'C = Cuti';
+    worksheet.getCell(lastRow + 2, 1).font = { bold: true };
+    worksheet.getCell(lastRow + 3, 1).value = 'M = Masuk / Hadir Tepat Waktu';
+    worksheet.getCell(lastRow + 4, 1).value = 'Mᵀ = Hadir Telat (ikut dihitung pada kolom Masuk (M) dan juga dihitung tersendiri pada kolom Hadir Telat (T))';
     worksheet.getCell(lastRow + 5, 1).value = 'S = Sakit';
-    worksheet.getCell(lastRow + 6, 1).value = 'D = Dinas Luar';
-    worksheet.getCell(lastRow + 7, 1).value = 'I = Izin Pribadi';
+    worksheet.getCell(lastRow + 6, 1).value = 'C = Cuti';
+    worksheet.getCell(lastRow + 7, 1).value = 'I = Izin';
+    worksheet.getCell(lastRow + 8, 1).value = 'A = Alpha';
+    worksheet.getCell(lastRow + 9, 1).value = 'D = Dinas Luar';
+    worksheet.getCell(lastRow + 10, 1).value = 'P = Menunggu Persetujuan';
+    worksheet.getCell(lastRow + 11, 1).value = 'Jumlah Kehadiran = Masuk (M + Mᵀ) + Dinas Luar (D) + Sakit (S), dengan ketentuan S atau D berturut-turut lebih dari 3 hari hanya dihitung maksimal 3 hari (hari ke-4 dst. dianggap tidak hadir).';
 
-    // Add Signature
-    // Place signature on the right side of the table
-    const signatureCol = Math.max(4, dates.length + 1);
+    // Signature
+    const signatureCol = Math.max(dateStartCol, totalCols - 5);
     addSignature(worksheet, lastRow, signatureCol);
 
-    // Adjust column widths
-    worksheet.getColumn(1).width = 25; // Nama Karyawan
-    worksheet.getColumn(2).width = 15; // NIP
-    worksheet.getColumn(3).width = 15; // Total Jam Kerja
-    for (let i = 4; i <= dates.length + 3; i++) {
-      worksheet.getColumn(i).width = 5; // Date columns
+    // Column widths
+    worksheet.getColumn(1).width = 5;  // NO
+    worksheet.getColumn(2).width = 30; // Nama Karyawan
+    worksheet.getColumn(3).width = 20; // NIP
+    worksheet.getColumn(4).width = 14; // Total Jam Kerja
+    for (let i = dateStartCol; i <= dateEndCol; i++) {
+      worksheet.getColumn(i).width = 4.2;
+    }
+    for (let i = dateEndCol + 1; i <= totalCols; i++) {
+      worksheet.getColumn(i).width = i === totalCols ? 7 : 5.2;
     }
 
     // Generate and download file
@@ -1292,53 +1615,94 @@ export default function AdminAttendance() {
                 <Table className="min-w-max">
                   <TableHeader>
                     <TableRow>
-                      <TableHead className="sticky left-0 bg-slate-50 z-20 border-r min-w-[150px]">Nama Karyawan</TableHead>
-                      <TableHead className="sticky left-[150px] bg-slate-50 z-20 border-r min-w-[100px]">NIP</TableHead>
-                      <TableHead className="sticky left-[250px] bg-slate-50 z-20 border-r min-w-[120px]">Total Jam Kerja</TableHead>
+                      <TableHead className="sticky left-0 bg-slate-50 z-20 border-r w-[200px] min-w-[200px] max-w-[200px]">Nama Karyawan</TableHead>
+                      <TableHead className="sticky left-[200px] bg-slate-50 z-20 border-r w-[155px] min-w-[155px] max-w-[155px]">NIP</TableHead>
+                      <TableHead className="sticky left-[355px] bg-slate-50 z-20 border-r w-[110px] min-w-[110px] max-w-[110px]">Total Jam Kerja</TableHead>
                       {dates.map(date => {
-                        const d = new Date(date);
+                        const d = parseLocalDate(date);
                         return (
-                          <TableHead key={date} className="text-center px-2 min-w-[40px] border-r">
+                          <TableHead key={date} className={`text-center px-2 min-w-[40px] border-r ${d.getDay() === 0 ? 'bg-red-50 text-red-600' : ''}`}>
                             {d.getDate()}
                           </TableHead>
                         );
                       })}
+                      <TableHead className="text-center px-2 min-w-[68px] border-r bg-slate-200 text-slate-900 font-semibold text-xs leading-tight">Sakit<br />(S)</TableHead>
+                      <TableHead className="text-center px-2 min-w-[68px] border-r bg-blue-100 text-blue-900 font-semibold text-xs leading-tight">Cuti<br />(C)</TableHead>
+                      <TableHead className="text-center px-2 min-w-[68px] border-r bg-yellow-200 text-yellow-900 font-semibold text-xs leading-tight">Izin<br />(I)</TableHead>
+                      <TableHead className="text-center px-2 min-w-[68px] border-r bg-red-200 text-red-900 font-semibold text-xs leading-tight">Alpha<br />(A)</TableHead>
+                      <TableHead className="text-center px-2 min-w-[74px] border-r bg-orange-200 text-orange-900 font-semibold text-xs leading-tight">Dinas Luar<br />(D)</TableHead>
+                      <TableHead className="text-center px-2 min-w-[68px] border-r bg-emerald-200 text-emerald-900 font-semibold text-xs leading-tight">Masuk<br />(M)</TableHead>
+                      <TableHead className="text-center px-2 min-w-[76px] border-r bg-lime-200 text-lime-900 font-semibold text-xs leading-tight">Hadir Telat<br />(T)</TableHead>
+                      <TableHead className="text-center px-2 min-w-[92px] bg-sky-100 text-sky-900 font-semibold text-xs leading-tight">Jumlah<br />Kehadiran</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {displayBulanan.map(emp => (
-                      <TableRow key={emp.nip}>
-                        <TableCell className="sticky left-0 bg-white z-10 border-r font-medium shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)]">{emp.nama}</TableCell>
-                        <TableCell className="sticky left-[150px] bg-white z-10 border-r shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)]">{emp.nip}</TableCell>
-                        <TableCell className="sticky left-[250px] bg-white z-10 border-r shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)]">{emp.totalHours}</TableCell>
-                        {dates.map(date => {
-                          let attInfo = emp.attendance[date as keyof typeof emp.attendance];
-                          if (typeof attInfo === 'string') {
-                            attInfo = { code: attInfo, hours: 0, onlyIn: false, bgColor: '' };
-                          } else if (!attInfo) {
-                            attInfo = { code: '-', hours: 0, onlyIn: false, bgColor: '' };
-                          }
-                          const { code, bgColor, onlyIn } = attInfo;
-                          
-                          return (
-                            <TableCell key={date} className={`text-center px-2 border-r ${bgColor || ''} ${onlyIn ? 'bg-yellow-100 dark:bg-yellow-900/30' : ''}`}>
-                               <span className={getStatusColor(code)}>{code}</span>
-                            </TableCell>
-                          );
-                        })}
-                      </TableRow>
-                    ))}
+                    {displayBulanan.map(emp => {
+                      const hasCapNotice = emp.counts.excessS > 0 || emp.counts.excessD > 0;
+                      const capParts: string[] = [];
+                      if (emp.counts.excessS > 0) capParts.push(`Sakit dihitung ${emp.counts.countedS}/${emp.counts.S} (${emp.counts.excessS} hari >3 berturut-turut tidak dihitung)`);
+                      if (emp.counts.excessD > 0) capParts.push(`Dinas Luar dihitung ${emp.counts.countedD}/${emp.counts.D} (${emp.counts.excessD} hari >3 berturut-turut tidak dihitung)`);
+                      return (
+                        <TableRow key={emp.nip}>
+                          <TableCell className="sticky left-0 bg-white z-10 border-r font-medium w-[200px] min-w-[200px] max-w-[200px] truncate shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]" title={emp.nama}>{emp.nama}</TableCell>
+                          <TableCell className="sticky left-[200px] bg-white z-10 border-r w-[155px] min-w-[155px] max-w-[155px] truncate shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]" title={emp.nip}>{emp.nip}</TableCell>
+                          <TableCell className="sticky left-[355px] bg-white z-10 border-r w-[110px] min-w-[110px] max-w-[110px] shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]">{emp.totalHours}</TableCell>
+                          {dates.map(date => {
+                            let attInfo = emp.attendance[date as keyof typeof emp.attendance];
+                            if (typeof attInfo === 'string') {
+                              attInfo = { code: attInfo, hours: 0, onlyIn: false, bgColor: '', isCappedOut: false };
+                            } else if (!attInfo) {
+                              attInfo = { code: '-', hours: 0, onlyIn: false, bgColor: '', isCappedOut: false };
+                            }
+                            const { code, bgColor, onlyIn, isCappedOut } = attInfo;
+                            const cellTitle = code === 'MT'
+                              ? 'Hadir Telat'
+                              : isCappedOut
+                                ? `${code === 'S' ? 'Sakit' : 'Dinas Luar'} (>3 hari berturut-turut, tidak dihitung hadir)`
+                                : undefined;
+                            return (
+                              <TableCell
+                                key={date}
+                                title={cellTitle}
+                                className={`text-center px-2 border-r ${bgColor || ''} ${onlyIn ? 'bg-yellow-100 dark:bg-yellow-900/30' : ''} ${isCappedOut ? 'bg-red-50/70' : ''}`}
+                              >
+                                {renderAttendanceCode(code)}
+                              </TableCell>
+                            );
+                          })}
+                          <TableCell className="text-center border-r font-medium bg-slate-50/70">{emp.counts.S}</TableCell>
+                          <TableCell className="text-center border-r font-medium bg-blue-50/50">{emp.counts.C}</TableCell>
+                          <TableCell className="text-center border-r font-medium bg-yellow-50/50">{emp.counts.I}</TableCell>
+                          <TableCell className="text-center border-r font-medium text-red-600 bg-red-50/50">{emp.counts.A}</TableCell>
+                          <TableCell className="text-center border-r font-medium bg-orange-50/50">{emp.counts.D}</TableCell>
+                          <TableCell className="text-center border-r font-semibold text-emerald-700 bg-emerald-50/50">{emp.counts.M}</TableCell>
+                          <TableCell className="text-center border-r font-semibold text-amber-700 bg-lime-50/60">{emp.counts.T}</TableCell>
+                          <TableCell
+                            className="text-center font-bold text-sky-900 bg-sky-50/70"
+                            title={hasCapNotice ? capParts.join(' • ') : `Masuk (${emp.counts.M}) + D (${emp.counts.countedD}) + S (${emp.counts.countedS})`}
+                          >
+                            {emp.counts.jumlahKehadiran}
+                            {hasCapNotice && <span className="text-red-500 text-[10px] ml-0.5">*</span>}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
                   </TableBody>
                 </Table>
               </div>
               <div className="mt-4 flex flex-wrap gap-4 text-sm text-slate-500">
                 <span className="flex items-center gap-1"><span className="font-bold text-emerald-600">M</span> = Masuk/Hadir</span>
+                <span className="flex items-center gap-1">{renderAttendanceCode('MT')} = Hadir Telat</span>
                 <span className="flex items-center gap-1"><span className="font-bold text-amber-600">C</span> = Cuti</span>
                 <span className="flex items-center gap-1"><span className="font-bold text-blue-600">S</span> = Sakit</span>
                 <span className="flex items-center gap-1"><span className="font-bold text-indigo-600">I</span> = Izin Pribadi</span>
+                <span className="flex items-center gap-1"><span className="font-bold text-red-600">A</span> = Alpha</span>
                 <span className="flex items-center gap-1"><span className="font-bold text-purple-600">D</span> = Dinas Luar</span>
                 <span className="flex items-center gap-1"><span className="font-bold text-rose-500">P</span> = Menunggu Persetujuan</span>
               </div>
+              <p className="mt-2 text-xs text-slate-500">
+                * <strong>Jumlah Kehadiran</strong> = Masuk (M + M<sup>T</sup>) + Dinas Luar (D) + Sakit (S), dengan ketentuan Dinas Luar atau Sakit lebih dari 3 hari berturut-turut hanya dihitung maksimal 3 hari (hari ke-4 dst. dianggap tidak hadir).
+              </p>
             </CardContent>
           </Card>
         </TabsContent>
