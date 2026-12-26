@@ -1,11 +1,14 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleSpreadsheet } from 'google-spreadsheet';
 import { JWT } from 'google-auth-library';
 import { Resend } from 'resend';
+import jpeg from 'jpeg-js';
+import { PNG } from 'pngjs';
 
 // Password hashing & timing-safe verification (backwards compatible with legacy plaintext rows)
 function hashPassword(plain: string): string {
@@ -2631,6 +2634,323 @@ async function startServer() {
     res.json({ success: true, message: 'Data absensi kegiatan berhasil dihapus' });
   });
 
+  const escapeHtml = (str: string) =>
+    String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const getCurrentGeneralSettings = async (): Promise<{ appName: string; appLogo: string }> => {
+    const fallbackName =
+      String(db.settings?.generalSettings?.appName || db.settings?.appName || 'Absensi Digital').trim() ||
+      'Absensi Digital';
+    const fallbackLogo = String(
+      (db.settings?.generalSettings as Record<string, unknown> | undefined)?.appLogo || ''
+    ).trim();
+    if (doc) {
+      try {
+        const settingsPayload = await getCachedData('settings', async () => {
+          const sheet = await getOrCreateSheet('Settings', ['key', 'value']);
+          if (sheet) {
+            const rows = await sheet.getRows();
+            const settings: Record<string, any> = {};
+            rows.forEach((row) => {
+              try {
+                settings[row.get('key')] = JSON.parse(row.get('value'));
+              } catch {
+                settings[row.get('key')] = row.get('value');
+              }
+            });
+            return settings;
+          }
+          return {};
+        });
+        const configuredName = String(
+          settingsPayload?.generalSettings?.appName || settingsPayload?.appName || ''
+        ).trim();
+        const configuredLogo = String(
+          settingsPayload?.generalSettings?.appLogo || ''
+        ).trim();
+        return {
+          appName: configuredName || fallbackName,
+          appLogo: configuredLogo || fallbackLogo
+        };
+      } catch (error) {
+        console.error('Error reading generalSettings:', error);
+      }
+    }
+    return { appName: fallbackName, appLogo: fallbackLogo };
+  };
+
+  const getAppLogoVersion = (appLogo: string): string => {
+    if (!appLogo) return 'default';
+    return crypto.createHash('sha256').update(appLogo).digest('hex').slice(0, 12);
+  };
+
+  const parseDataUrl = (value: string): { mimeType: string; buffer: Buffer } | null => {
+    const match = value.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/);
+    if (!match) return null;
+    try {
+      return {
+        mimeType: match[1].toLowerCase(),
+        buffer: Buffer.from(match[2].replace(/\s+/g, ''), 'base64')
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const isHttpUrl = (value: string): boolean => {
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  };
+
+  const detectEdgeBackgroundColor = (
+    width: number,
+    height: number,
+    data: Uint8Array | Buffer
+  ): [number, number, number] => {
+    const sampleCoords: [number, number][] = [
+      [0, 0],
+      [Math.max(0, width - 1), 0],
+      [0, Math.max(0, height - 1)],
+      [Math.max(0, width - 1), Math.max(0, height - 1)]
+    ];
+    const samples: [number, number, number][] = [];
+    for (const [x, y] of sampleCoords) {
+      const idx = (y * width + x) * 4;
+      const a = data[idx + 3];
+      if (a < 230) {
+        return [255, 255, 255];
+      }
+      samples.push([data[idx], data[idx + 1], data[idx + 2]]);
+    }
+    const avgR = Math.round(samples.reduce((s, p) => s + p[0], 0) / samples.length);
+    const avgG = Math.round(samples.reduce((s, p) => s + p[1], 0) / samples.length);
+    const avgB = Math.round(samples.reduce((s, p) => s + p[2], 0) / samples.length);
+    const isUniform = samples.every(
+      ([r, g, b]) =>
+        Math.abs(r - avgR) <= 28 &&
+        Math.abs(g - avgG) <= 28 &&
+        Math.abs(b - avgB) <= 28
+    );
+    return isUniform ? [avgR, avgG, avgB] : [255, 255, 255];
+  };
+
+  const renderSquarePng = (
+    src: { width: number; height: number; data: Uint8Array | Buffer },
+    size: number,
+    maskable: boolean
+  ): Buffer => {
+    const [bgR, bgG, bgB] = detectEdgeBackgroundColor(src.width, src.height, src.data);
+    const dst = new PNG({ width: size, height: size });
+    for (let i = 0; i < size * size * 4; i += 4) {
+      dst.data[i] = bgR;
+      dst.data[i + 1] = bgG;
+      dst.data[i + 2] = bgB;
+      dst.data[i + 3] = 255;
+    }
+
+    const innerSize = maskable ? Math.round(size * 0.8) : size;
+    const scale = Math.min(innerSize / src.width, innerSize / src.height);
+    const drawW = Math.max(1, Math.round(src.width * scale));
+    const drawH = Math.max(1, Math.round(src.height * scale));
+    const offsetX = Math.floor((size - drawW) / 2);
+    const offsetY = Math.floor((size - drawH) / 2);
+
+    const sampleChannel = (sx: number, sy: number) => {
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const x1 = Math.min(src.width - 1, x0 + 1);
+      const y1 = Math.min(src.height - 1, y0 + 1);
+      const fx = sx - x0;
+      const fy = sy - y0;
+
+      const i00 = (y0 * src.width + x0) * 4;
+      const i10 = (y0 * src.width + x1) * 4;
+      const i01 = (y1 * src.width + x0) * 4;
+      const i11 = (y1 * src.width + x1) * 4;
+
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+
+      const r = src.data[i00] * w00 + src.data[i10] * w10 + src.data[i01] * w01 + src.data[i11] * w11;
+      const g = src.data[i00 + 1] * w00 + src.data[i10 + 1] * w10 + src.data[i01 + 1] * w01 + src.data[i11 + 1] * w11;
+      const b = src.data[i00 + 2] * w00 + src.data[i10 + 2] * w10 + src.data[i01 + 2] * w01 + src.data[i11 + 2] * w11;
+      const a = (src.data[i00 + 3] * w00 + src.data[i10 + 3] * w10 + src.data[i01 + 3] * w01 + src.data[i11 + 3] * w11) / 255;
+
+      return [r, g, b, a];
+    };
+
+    for (let dy = 0; dy < drawH; dy++) {
+      const sy = Math.max(0, Math.min(src.height - 1, ((dy + 0.5) / drawH) * src.height - 0.5));
+      const py = offsetY + dy;
+      if (py < 0 || py >= size) continue;
+      for (let dx = 0; dx < drawW; dx++) {
+        const sx = Math.max(0, Math.min(src.width - 1, ((dx + 0.5) / drawW) * src.width - 0.5));
+        const px = offsetX + dx;
+        if (px < 0 || px >= size) continue;
+        const [r, g, b, a] = sampleChannel(sx, sy);
+        const dstIdx = (py * size + px) * 4;
+        dst.data[dstIdx] = Math.round(r * a + bgR * (1 - a));
+        dst.data[dstIdx + 1] = Math.round(g * a + bgG * (1 - a));
+        dst.data[dstIdx + 2] = Math.round(b * a + bgB * (1 - a));
+        dst.data[dstIdx + 3] = 255;
+      }
+    }
+
+    return PNG.sync.write(dst);
+  };
+
+  const renderedIconCache = new Map<string, Buffer>();
+  const ALLOWED_ICON_SIZES = new Set([64, 180, 192, 512]);
+  const CONVERTIBLE_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png']);
+
+  const sendDefaultLogoFile = (res: express.Response) => {
+    const candidates = [
+      path.join(process.cwd(), 'public', 'logo.png'),
+      path.join(process.cwd(), 'dist', 'logo.png')
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        return res.sendFile(candidate);
+      }
+    }
+    return res.status(404).end();
+  };
+
+  app.get('/app-icon', async (req, res) => {
+    const rawSize = Number(req.query.size);
+    const size = ALLOWED_ICON_SIZES.has(rawSize) ? rawSize : 192;
+    const maskable = req.query.maskable === '1' || req.query.maskable === 'true';
+
+    try {
+      const { appLogo } = await getCurrentGeneralSettings();
+      if (!appLogo) {
+        return sendDefaultLogoFile(res);
+      }
+
+      if (isHttpUrl(appLogo)) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        return res.redirect(302, appLogo);
+      }
+
+      const parsed = parseDataUrl(appLogo);
+      if (!parsed) {
+        return sendDefaultLogoFile(res);
+      }
+
+      const version = getAppLogoVersion(appLogo);
+      const etag = `"${version}-${size}-${maskable ? 1 : 0}"`;
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      if (req.headers['if-none-match'] === etag) {
+        return res.status(304).end();
+      }
+
+      if (!CONVERTIBLE_MIME_TYPES.has(parsed.mimeType)) {
+        res.setHeader('Content-Type', parsed.mimeType);
+        return res.send(parsed.buffer);
+      }
+
+      const cacheKey = `${version}:${size}:${maskable ? 1 : 0}`;
+      let pngBuffer = renderedIconCache.get(cacheKey);
+      if (!pngBuffer) {
+        const decoded =
+          parsed.mimeType === 'image/png'
+            ? PNG.sync.read(parsed.buffer)
+            : jpeg.decode(parsed.buffer, { useTArray: true, formatAsRGBA: true });
+        pngBuffer = renderSquarePng(decoded, size, maskable);
+        if (renderedIconCache.size >= 24) {
+          renderedIconCache.clear();
+        }
+        renderedIconCache.set(cacheKey, pngBuffer);
+      }
+
+      res.setHeader('Content-Type', 'image/png');
+      return res.send(pngBuffer);
+    } catch (error) {
+      console.error('Error serving dynamic app icon:', error);
+      return sendDefaultLogoFile(res);
+    }
+  });
+
+  const getManifestIcons = (appLogo: string) => {
+    if (!appLogo) {
+      return [
+        { src: '/logo.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/logo.png', sizes: '512x512', type: 'image/png', purpose: 'any' }
+      ];
+    }
+    if (isHttpUrl(appLogo)) {
+      return [
+        { src: appLogo, sizes: 'any', purpose: 'any' }
+      ];
+    }
+    const parsed = parseDataUrl(appLogo);
+    if (!parsed) {
+      return [
+        { src: '/logo.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/logo.png', sizes: '512x512', type: 'image/png', purpose: 'any' }
+      ];
+    }
+    const version = getAppLogoVersion(appLogo);
+    if (!CONVERTIBLE_MIME_TYPES.has(parsed.mimeType)) {
+      return [
+        { src: `/app-icon?v=${version}`, sizes: 'any', type: parsed.mimeType, purpose: 'any' }
+      ];
+    }
+    return [
+      {
+        src: `/app-icon?size=192&v=${version}`,
+        sizes: '192x192',
+        type: 'image/png',
+        purpose: 'any'
+      },
+      {
+        src: `/app-icon?size=512&v=${version}`,
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'any'
+      },
+      {
+        src: `/app-icon?size=512&maskable=1&v=${version}`,
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'maskable'
+      }
+    ];
+  };
+
+  const serveDynamicManifest = async (_req: express.Request, res: express.Response) => {
+    const { appName, appLogo } = await getCurrentGeneralSettings();
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.json({
+      id: '/',
+      name: appName,
+      short_name: appName,
+      theme_color: '#14b8a6',
+      background_color: '#ffffff',
+      display: 'standalone',
+      start_url: '/',
+      scope: '/',
+      icons: getManifestIcons(appLogo)
+    });
+  };
+
+  app.get('/manifest.webmanifest', serveDynamicManifest);
+  app.get('/manifest.json', serveDynamicManifest);
+
   app.get('/healthz', (req, res) => {
     res.status(200).json({ status: 'ok' });
   });
@@ -2645,9 +2965,45 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    const indexPath = path.join(distPath, 'index.html');
+    app.use(express.static(distPath, { index: false }));
+    app.get('*', async (_req, res) => {
+      try {
+        const { appName, appLogo } = await getCurrentGeneralSettings();
+        const safeName = escapeHtml(appName);
+        const logoVersion = getAppLogoVersion(appLogo);
+        const faviconHref = appLogo
+          ? (isHttpUrl(appLogo) ? escapeHtml(appLogo) : `/app-icon?size=192&v=${logoVersion}`)
+          : '/logo.png';
+        const appleTouchHref = appLogo
+          ? (isHttpUrl(appLogo) ? escapeHtml(appLogo) : `/app-icon?size=180&v=${logoVersion}`)
+          : '/logo.png';
+        const manifestHref = `/manifest.webmanifest?v=${encodeURIComponent(`${appName}-${logoVersion}`)}`;
+
+        let html = fs.readFileSync(indexPath, 'utf-8');
+        html = html.replace(
+          /<meta\s+name=["']apple-mobile-web-app-title["']\s+content=["'][^"']*["']\s*\/?>/i,
+          () => `<meta name="apple-mobile-web-app-title" content="${safeName}" />`
+        );
+        html = html.replace(
+          /<link\s+rel=["']icon["'][^>]*\/?>/i,
+          () => `<link rel="icon" type="image/png" href="${faviconHref}" />`
+        );
+        html = html.replace(
+          /<link\s+rel=["']apple-touch-icon["'][^>]*\/?>/i,
+          () => `<link rel="apple-touch-icon" sizes="180x180" href="${appleTouchHref}" />`
+        );
+        html = html.replace(
+          /<link\s+rel=["']manifest["'][^>]*\/?>/i,
+          () => `<link rel="manifest" href="${escapeHtml(manifestHref)}" />`
+        );
+        html = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeName}</title>`);
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.send(html);
+      } catch {
+        res.sendFile(indexPath);
+      }
     });
   }
 

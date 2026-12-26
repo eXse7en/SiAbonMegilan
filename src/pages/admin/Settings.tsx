@@ -110,6 +110,9 @@ export default function AdminSettings() {
       const data = await response.json();
       if (response.ok && data.success !== false) {
         localStorage.setItem(key, JSON.stringify(value));
+        if (key === 'generalSettings') {
+          window.dispatchEvent(new CustomEvent('appSettingsUpdated', { detail: value }));
+        }
         toast.success(successMessage);
       } else {
         toast.error(data.message || "Gagal menyimpan pengaturan ke server");

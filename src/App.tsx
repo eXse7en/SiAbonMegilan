@@ -41,8 +41,106 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
+function getShortHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function applyAppMetadata(rawName?: string, rawLogo?: string) {
+  const cleanName = typeof rawName === 'string' ? rawName.trim() : '';
+  const cleanLogo = typeof rawLogo === 'string' ? rawLogo.trim() : '';
+
+  if (cleanName) {
+    document.title = cleanName;
+
+    let appleTitleMeta = document.querySelector<HTMLMetaElement>('meta[name="apple-mobile-web-app-title"]');
+    if (!appleTitleMeta) {
+      appleTitleMeta = document.createElement('meta');
+      appleTitleMeta.name = 'apple-mobile-web-app-title';
+      document.head.appendChild(appleTitleMeta);
+    }
+    appleTitleMeta.content = cleanName;
+  }
+
+  const logoVersion = cleanLogo ? getShortHash(cleanLogo) : 'default';
+  const faviconHref = cleanLogo
+    ? (isHttpUrl(cleanLogo) ? cleanLogo : `/app-icon?size=192&v=${logoVersion}`)
+    : '/logo.png';
+  const appleTouchHref = cleanLogo
+    ? (isHttpUrl(cleanLogo) ? cleanLogo : `/app-icon?size=180&v=${logoVersion}`)
+    : '/logo.png';
+
+  let faviconLink = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (!faviconLink) {
+    faviconLink = document.createElement('link');
+    faviconLink.rel = 'icon';
+    faviconLink.type = 'image/png';
+    document.head.appendChild(faviconLink);
+  }
+  faviconLink.href = faviconHref;
+
+  let appleTouchLink = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+  if (!appleTouchLink) {
+    appleTouchLink = document.createElement('link');
+    appleTouchLink.rel = 'apple-touch-icon';
+    document.head.appendChild(appleTouchLink);
+  }
+  appleTouchLink.setAttribute('sizes', '180x180');
+  appleTouchLink.href = appleTouchHref;
+
+  if (cleanName || cleanLogo) {
+    let manifestLink = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+    if (!manifestLink) {
+      manifestLink = document.createElement('link');
+      manifestLink.rel = 'manifest';
+      document.head.appendChild(manifestLink);
+    }
+    manifestLink.href = `/manifest.webmanifest?v=${encodeURIComponent(`${cleanName || 'app'}-${logoVersion}`)}`;
+  }
+}
+
 export default function App() {
   const [timeSynced, setTimeSynced] = React.useState(false);
+
+  useEffect(() => {
+    const syncAppMetadata = async () => {
+      try {
+        const res = await fetch('/api/settings');
+        if (!res.ok) return;
+        const data = await res.json();
+        const appName = data?.generalSettings?.appName || data?.appName || '';
+        const appLogo = data?.generalSettings?.appLogo || '';
+        applyAppMetadata(appName, appLogo);
+      } catch (err) {
+        console.error('Failed to sync app metadata:', err);
+      }
+    };
+    syncAppMetadata();
+
+    const handleSettingsUpdated = (event: Event) => {
+      const customEvent = event as CustomEvent<{ appName?: string; appLogo?: string }>;
+      if (customEvent?.detail) {
+        applyAppMetadata(customEvent.detail.appName, customEvent.detail.appLogo);
+      }
+    };
+    window.addEventListener('appSettingsUpdated', handleSettingsUpdated);
+    return () => {
+      window.removeEventListener('appSettingsUpdated', handleSettingsUpdated);
+    };
+  }, []);
 
   useEffect(() => {
     let mounted = true;

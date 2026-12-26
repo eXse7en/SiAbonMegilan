@@ -13,31 +13,13 @@ export default defineConfig(({mode}) => {
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: 'auto',
+        manifest: false,
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024, // 5MB
-          navigateFallbackDenylist: [/^\/api/]
+          navigateFallbackDenylist: [/^\/api/, /^\/manifest\.webmanifest$/, /^\/manifest\.json$/, /^\/app-icon/]
         },
         devOptions: {
           enabled: false
-        },
-        manifest: {
-          name: 'Si Abon Elite App',
-          short_name: 'Si Abon',
-          theme_color: '#14b8a6',
-          display: 'standalone',
-          start_url: '/',
-          icons: [
-            {
-              src: '/logo.png',
-              sizes: '192x192',
-              type: 'image/png'
-            },
-            {
-              src: '/logo.png',
-              sizes: '512x512',
-              type: 'image/png'
-            }
-          ]
         }
       })
     ],
