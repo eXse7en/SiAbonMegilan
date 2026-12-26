@@ -2978,7 +2978,6 @@ async function startServer() {
         const appleTouchHref = appLogo
           ? (isHttpUrl(appLogo) ? escapeHtml(appLogo) : `/app-icon?size=180&v=${logoVersion}`)
           : '/logo.png';
-        const manifestHref = `/manifest.webmanifest?v=${encodeURIComponent(`${appName}-${logoVersion}`)}`;
 
         let html = fs.readFileSync(indexPath, 'utf-8');
         html = html.replace(
@@ -2995,7 +2994,7 @@ async function startServer() {
         );
         html = html.replace(
           /<link\s+rel=["']manifest["'][^>]*\/?>/i,
-          () => `<link rel="manifest" href="${escapeHtml(manifestHref)}" />`
+          () => `<link rel="manifest" href="/manifest.webmanifest" />`
         );
         html = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeName}</title>`);
         res.setHeader('Content-Type', 'text/html; charset=utf-8');

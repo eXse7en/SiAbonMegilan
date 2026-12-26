@@ -101,14 +101,14 @@ function applyAppMetadata(rawName?: string, rawLogo?: string) {
   appleTouchLink.setAttribute('sizes', '180x180');
   appleTouchLink.href = appleTouchHref;
 
-  if (cleanName || cleanLogo) {
-    let manifestLink = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
-    if (!manifestLink) {
-      manifestLink = document.createElement('link');
-      manifestLink.rel = 'manifest';
-      document.head.appendChild(manifestLink);
-    }
-    manifestLink.href = `/manifest.webmanifest?v=${encodeURIComponent(`${cleanName || 'app'}-${logoVersion}`)}`;
+  let manifestLink = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+  if (!manifestLink) {
+    manifestLink = document.createElement('link');
+    manifestLink.rel = 'manifest';
+    document.head.appendChild(manifestLink);
+  }
+  if (manifestLink.getAttribute('href') !== '/manifest.webmanifest') {
+    manifestLink.setAttribute('href', '/manifest.webmanifest');
   }
 }
 
@@ -118,7 +118,7 @@ export default function App() {
   useEffect(() => {
     const syncAppMetadata = async () => {
       try {
-        const res = await fetch('/api/settings');
+        const res = await fetch('/api/settings', { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
         const appName = data?.generalSettings?.appName || data?.appName || '';
@@ -134,6 +134,10 @@ export default function App() {
       const customEvent = event as CustomEvent<{ appName?: string; appLogo?: string }>;
       if (customEvent?.detail) {
         applyAppMetadata(customEvent.detail.appName, customEvent.detail.appLogo);
+        fetch('/manifest.webmanifest', { cache: 'reload' }).catch(() => {});
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.getRegistration().then((reg) => reg?.update()).catch(() => {});
+        }
       }
     };
     window.addEventListener('appSettingsUpdated', handleSettingsUpdated);
