@@ -49,7 +49,18 @@ export default function AdminLayout() {
 
     // Refresh count every 30 seconds
     const interval = setInterval(fetchSettings, 30000);
-    return () => clearInterval(interval);
+
+    const handleSettingsUpdated = (event: Event) => {
+      const customEvent = event as CustomEvent<{ appName?: string; appLogo?: string }>;
+      if (customEvent?.detail?.appName !== undefined) setAppName(customEvent.detail.appName);
+      if (customEvent?.detail?.appLogo !== undefined) setAppLogo(customEvent.detail.appLogo);
+    };
+    window.addEventListener('appSettingsUpdated', handleSettingsUpdated);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('appSettingsUpdated', handleSettingsUpdated);
+    };
   }, []);
 
   const handleLogout = () => {
